@@ -2,6 +2,8 @@
 
 Identifies which mailboxes, OneDrive accounts, SharePoint sites, and Teams matter most to your business, groups them into recovery-priority tiers (Critical Group 1 recovers first, then 2, then 3), and estimates how long each tier takes to recover and what downtime would cost. A data-driven starting point for a recovery-sequencing conversation — not a replacement for what you already know about your own environment.
 
+> **v2.0.1**: currency selector, recovery window 1-30 days, Compact and Large RTO presets, `-EntraIdGroup` scoping (Exchange/OneDrive; SharePoint/Teams stay whole-tenant), optional MBS comparison, Business Impact tab and "What is at stake" strip on the Executive Summary. Recovery math is unchanged at defaults. See CHANGELOG.
+
 > **v2.0**: one run produces the interactive report **and** a Summary report (aggregates only, safe to forward). New: Groups & Recovery Model tab (criticality and recovery merged), collapsed group and workload breakdowns, sortable tables, one storage unit (GB/TB toggle), Recovery Insights (outlier objects), hours saved and Group 1 downtime cost avoided, dark theme. Recovery-time constants are unchanged from 3.x.
 
 **Script file:** `Invoke-RecoveryAssessment-M365-Full.ps1`
@@ -103,6 +105,42 @@ Connects via an Enterprise App (application permissions, certificate auth) inste
 ```
 Raises the Microsoft Graph client timeout beyond the default of 900 seconds (15 minutes). On a very large tenant, the profile-enrichment step (`Get-MgUser -All`) can take long enough that the Graph SDK's own default timeout cancels the request mid-run — this shows up as `WARNING: User profile enrichment failed (...HttpClient.Timeout... elapsing.)` and silently drops JobTitle/Department/Manager/Groups enrichment for every row. 900 seconds comfortably covers every tenant size seen so far; raise it further only if you see that warning.
 
+```powershell
+.\Invoke-RecoveryAssessment-M365-Full.ps1 -EntraIdGroup "Finance Staff","Legal"
+```
+Limits **Exchange and OneDrive** to the members of the named Entra ID group(s) (display names or object IDs; comma-separated or repeated; nested groups resolve to users). Sizing, Group 1-3 and recovery times are then calculated for that population and the report is labelled as scoped on every tab, the Summary, PDFs and CSV. **SharePoint and Teams cannot be split by user**, so they are always whole-tenant; on a scoped run they are left out of the recovery figures by default. Needs `Group.Read.All`; fails with a clear message if a group is missing, ambiguous (use the object ID), has no user members, or if report names are concealed so no member matches. Not available with `-NoGroups` or `-OfflinePath`. Shared, group and room mailboxes are not attributed to a user and fall outside a scoped view.
+
+In the Interactive report a scoped run adds two toggles under the recovery ladder: **View** (scoped group(s) vs entire tenant) and **Include SharePoint and Teams** (off by default on scoped runs). Every user is kept in the file, so the entire-tenant view works offline. The Sizing tab shows scoped and entire-tenant figures side by side. The SharePoint/OneDrive restore-thread tier always follows the whole tenant's object count. CSVs and console output written by the script itself remain whole-tenant.
+
+```powershell
+.\Invoke-RecoveryAssessment-M365-Full.ps1 -EntraIdGroup "Finance Staff" -ScopeOnly
+```
+Drops out-of-scope Exchange and OneDrive rows from the Interactive report (for customers who do not want other users' data in the file). The entire-tenant view is then unavailable.
+
+```powershell
+.\Invoke-RecoveryAssessment-M365-Full.ps1 -RecoveryWindowDays 14
+```
+Recent-data window for the recovery model, **1-30 days** (default 7). 1-7 scales the 7-day activity report; 8-30 interpolates between the 7-day and 30-day reports (pulled automatically; offline runs need the three `*_30d.csv` exports, otherwise the window is limited to 7 with a warning). A longer window treats more data as recent, so Group 1 holds fewer objects for the same budget.
+
+```powershell
+.\Invoke-RecoveryAssessment-M365-Full.ps1 -RTOPreset Compact
+```
+`Auto` (default), `Compact` (1/2/4 h), `Standard` (4/24/72 h), `Enterprise` (24/120/240 h), `Large` (72/240/480 h), or `Enterprise Plus`. Auto follows the whole-tenant Mass Recovery time: up to 3 days Compact, 3-10 days Standard, 10-45 days Enterprise, over 45 days Large. A preset whose Group 1 budget would swallow a whole workload steps down one preset.
+
+```powershell
+.\Invoke-RecoveryAssessment-M365-Full.ps1 -Currency EUR
+```
+Currency code shown on downtime-cost figures (USD default; also selectable in the report header). Label only: no exchange rates are applied, so enter the rate in that currency.
+
+## Other switches
+
+- `-OutputPath <folder>`: where CSVs, the HTML reports and the raw exports are written. Defaults to a timestamped `M365CriticalityAssessment_<date>_<time>` folder in the current directory.
+- `-CustomerName "<name>"`: the customer label shown in the report header and titles. Defaults to the signed-in account's domain.
+- `-RecoveryLicenseTier Auto|0-1k|1k-5k|5k-15k|15k-50k|50k+`: the SharePoint/OneDrive restore-thread tier. `Auto` (default) picks it from the tenant's object count; changeable live in the report.
+- `-Group1TargetHours`, `-Group2TargetHours`, `-Group3TargetHours`: explicit cumulative RTO targets in hours. They always win over `-RTOPreset`.
+- `-IncludeGroupConnectedSites`: keep SharePoint sites that belong to Microsoft 365 Groups or Teams as their own rows (by default they are treated as part of the team and not double counted).
+- Scoring weights and keywords (`-MailboxWeights`, `-OneDriveWeights`, `-SharePointWeights`, `-TeamsWeights`, `-TitleWeights`, `-TitleWeightContribution`, `-HubSiteKeywords`, `-HubSiteBonus`): see `Get-Help .\Invoke-RecoveryAssessment-M365-Full.ps1 -Parameter *`; the Methodology & Glossary tab lists the current values.
+
 ## What You Get
 
 - `Mailboxes.csv`, `OneDrive.csv`, `SharePointSites.csv`, `Teams.csv` — full metric detail and tier assignment per object.
@@ -131,7 +169,9 @@ Without Exchange Online, shared mailboxes are an **estimate**: a shared mailbox 
 
 A single, self-contained HTML file — no server or installation needed to view it. Scoring weights, RTO targets, recovery window, and downtime cost all recompute live in your browser, so you can explore "what if" scenarios without re-running the script.
 
-**Tabs:** Executive Summary, Report (detailed breakdown), Criticality Groups (live scoring controls and manual tier overrides), Recovery (RTO modeling), Methodology & Glossary, Sizing, and Changes Since Last Run (when `-CompareTo` is used).
+**Tabs:** Executive Summary, Business Impact (top 10 objects per workload, with a Mask names toggle), Report (detailed breakdown), Recovery Playbook, Groups & Recovery Model (live scoring controls, RTO modeling and manual tier overrides), Recovery Insights, Methodology & Glossary, Sizing, and Changes Since Last Run (when `-CompareTo` is used).
+
+The Executive Summary header has a currency selector, and under the recovery ladder an optional **Microsoft 365 Backup (MBS) comparison** (editable restore rate, default 2 TB/hr) that adds a small "ABR vs MBS downtime avoided" callout; the headline stays Rubrik Mass Recovery.
 
 Two PDF export options — **One Page Summary** and **Full Report** — both computed fresh from whatever's on screen at export time.
 
@@ -158,11 +198,13 @@ Every object gets a composite score from weighted, normalized metrics, so a mail
 
 **RTO presets:**
 
-| Preset | Group 1 | Group 2 | Group 3 |
-|---|---|---|---|
-| Standard | 4h | 24h | 72h |
-| Enterprise | 24h | 5 days | 10 days |
-| Auto (default) | Automatically picks Standard or Enterprise from an early tenant-wide recovery-time estimate |
+| Preset | Group 1 | Group 2 | Group 3 | Auto picks it when whole-tenant Mass Recovery is |
+|---|---|---|---|---|
+| Compact | 1h | 2h | 4h | up to 3 days |
+| Standard | 4h | 24h | 72h | 3-10 days |
+| Enterprise | 24h | 5 days | 10 days | 10-45 days |
+| Large | 3 days | 10 days | 20 days | over 45 days |
+| Auto (default) | Picks one of the above from an early tenant-wide recovery-time estimate | | | |
 | Custom | Any values you pass explicitly via `-Group1/2/3TargetHours` — always wins over a preset |
 
 Every scoring weight can be adjusted at the command line or live in the report; the Methodology & Glossary tab shows the full current list. `-TierSplit` reshapes Teams' thirds.
@@ -273,11 +315,15 @@ Create one empty folder, for example `C:\RubrikAssessment\input\`, and save each
 | 8 | **SharePoint** -> *Site usage* tab | 7 days | `sharepoint_usage_7d.csv` |
 | 9 | **Microsoft Teams** -> *Team usage* tab (optional) | 180 days | `teams_team_activity.csv` |
 
+| 10 | **Email activity** | 30 days (optional) | `email_activity_30d.csv` |
+| 11 | **OneDrive** -> *Activity* tab | 30 days (optional) | `onedrive_activity_30d.csv` |
+| 12 | **SharePoint** -> *Site usage* tab | 30 days (optional) | `sharepoint_usage_30d.csv` |
 Notes:
 
-- Files 1-8 are required. File 9 is optional; without it Teams is reported as not modeled.
-- Use the same long period for every non-7-day file. If you pick a period other than 180 days, pass the matching `-Period` (`D30`, `D90`) when you run the script. The script checks each file's *Report Period* column and warns on a mismatch. It also rejects any file missing its key column (a wrong export).
+- Every file except the Teams file and the 30-day files is required; the script stops and names anything missing. Without the Teams file, Teams is reported as not modeled.
+- Use the same long period for every file except the 7-day and 30-day ones. If you pick a period other than 180 days, pass the matching `-Period` (`D30`, `D90`) when you run the script. The script checks each file's *Report Period* column and warns on a mismatch. It also rejects any file missing its key column (a wrong export).
 - The **7-day files drive the recent-data (ABR) recovery estimate** and cannot be skipped or substituted.
+- Files 10-12 (30-day) are optional. With them, `-RecoveryWindowDays` can be set anywhere from 1 to 30; without them the window is limited to 7 days and the script warns.
 - For Teams, open the **Team usage** tab (not *User activity*) and use the **Export** link at the **bottom-left of the team table** (it shows an item count, e.g. "13 items"). Do not use the Export links above the charts; they export daily totals (for example `TeamsTeamCounts...csv`, columns `PublicTeams, PrivateTeams, ...`), not one row per team. The script rejects a file without a `Team Id` column and runs without Teams.
 - Do not open and re-save the CSVs in Excel (it can change encoding and dates). Save them straight from the browser download.
 

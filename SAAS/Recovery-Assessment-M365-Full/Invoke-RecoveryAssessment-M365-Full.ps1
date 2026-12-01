@@ -3,7 +3,7 @@
     M365 Recovery Criticality Assessment - tiers Mailboxes, OneDrive accounts,
     SharePoint sites, and Teams into Critical Group 1/2/3 based on Microsoft
     Graph usage activity, then models recovery time and downtime cost per
-    group for BC/DR recovery-sequencing conversations. (v2.0.0)
+    group for BC/DR recovery-sequencing conversations. (v2.0.1)
 
 .DESCRIPTION
     v2.0.0 - second-generation Recovery Assessment. Built on the 3.17.1
@@ -204,6 +204,28 @@
     group is always one more. Above 3 the RTO targets default to Enterprise Plus (sized to the tenant).
     Changeable live in the report.
 
+.PARAMETER RecoveryWindowDays
+    Recent-data window the recovery model uses, 1-30 days (default 7). 1-7 scales the 7-day activity report; 8-30
+    interpolates between the 7-day and 30-day reports (the 30-day exports are pulled automatically; offline runs
+    need the three *_30d.csv files, otherwise the window is clamped to 7 with a warning).
+
+.PARAMETER RTOPreset
+    Auto (default), Compact (1/2/4 h), Standard (4/24/72 h), Enterprise (24/120/240 h), Large (72/240/480 h) or
+    Enterprise Plus. Auto picks from the whole-tenant Mass Recovery time: up to 3 days Compact, 3-10 days Standard,
+    10-45 days Enterprise, more than 45 days Large. -Group1/2/3TargetHours override it.
+
+.PARAMETER Currency
+    Currency code shown on downtime-cost figures (USD default; 20 codes). Label only - no exchange rates are applied.
+
+.PARAMETER EntraIdGroup
+    Limit Exchange and OneDrive to the members of these Entra ID group(s): display names or object IDs, comma-separated
+    or repeated. SharePoint and Teams cannot be split by user and stay whole-tenant (off in the recovery figures by
+    default on a scoped run; switch them on in the report). Fails if a group is missing, ambiguous or empty, and with
+    -NoGroups or -OfflinePath. Needs Group.Read.All.
+.PARAMETER ScopeOnly
+    With -EntraIdGroup, do not embed out-of-scope users in the Interactive report (the entire-tenant view is then
+    unavailable). Note the CSVs and console output written by the script itself still cover the whole tenant.
+
 .PARAMETER OutputPath
     Folder to write CSVs/HTML to. Defaults to a timestamped folder.
 
@@ -294,6 +316,13 @@ param(
     # read scope yet) and revert to the pre-v3.14.0 behavior.
     [switch]$NoGroups,
 
+    # v2.0.1: limit Exchange and OneDrive to the members of these Entra ID group(s) (display names or object IDs, comma-separated or repeated).
+    # Sizing, criticality groups and recovery are then calculated for that population; the report can switch to the entire tenant.
+    # SharePoint and Teams cannot be split by user, so they stay whole-tenant (and are left out of the recovery figures by default on a scoped run).
+    [string[]]$EntraIdGroup,
+    # v2.0.1: with -EntraIdGroup, do not embed the out-of-scope users in the report (security-sensitive customers). The entire-tenant view is then unavailable.
+    [switch]$ScopeOnly,
+
     # Sizing tab detail - Archive Mailbox storage/items and Recoverable
     # Items sizing, ported from the standalone Get-RubrikM365SizingInfo.ps1
     # sizing script. Requires a SEPARATE Exchange Online connection
@@ -329,11 +358,16 @@ param(
     # Recovery tab; windows shorter than 7 days linearly scale down the real
     # D7 activity signal already collected (no separate report needed per
     # value). See the Methodology tab.
-    [ValidateRange(0, 7)]
+    # v2.0.1: 1-30 days (ABR can now restore back up to 30 days). Windows up to 7 days scale the D7 signal; 8-30 days
+    # interpolate between the D7 and D30 usage reports (daily-average change rate). Default 7.
+    [ValidateRange(1, 30)]
     [double]$RecoveryWindowDays = 7,
     # v2.0: default 0. The report shows hours saved always and prompts the customer to enter their own
     # downtime cost per hour to see potential cost avoidance (no invented dollar figure).
     [double]$DowntimeCostPerHour = 0,
+    # v2.0.1: display currency for the downtime cost (label only, no FX conversion). The customer can also change it in the report header.
+    [ValidateSet('USD','EUR','GBP','CAD','AUD','NZD','CHF','JPY','CNY','HKD','SGD','INR','KRW','BRL','MXN','SEK','NOK','DKK','ZAR','AED')]
+    [string]$Currency = 'USD',
 
     # NEW v3.0.0, meaning corrected in v3.1.0: customizable, CUMULATIVE
     # recovery-time-objective (RTO) targets in hours for Mailboxes/OneDrive/
@@ -353,7 +387,9 @@ param(
     # Enterprise) and always surfaces which it picked and why - never silent.
     # 'Custom' (or explicitly passing any -Group1/2/3TargetHours) always wins
     # over whatever a preset would have chosen.
-    [ValidateSet('Auto','Standard','Enterprise','Custom')]
+    # v2.0.1: Compact = 1/2/4h and Large = 72/240/480h added. Auto bands by early full-tenant Mass estimate: up to 3 days Compact,
+    # 3-10 days Standard, 10-45 days Enterprise, over 45 days Large.
+    [ValidateSet('Auto','Compact','Standard','Enterprise','Large','Custom')]
     [string]$RTOPreset = 'Auto',
 
     # NEW v2.0.0: print the Enterprise App (application-permission) setup guide
@@ -423,6 +459,18 @@ if ($OfflinePath) {
     $Groups = $false
     if ($DetailedSizing) { Write-Warning '-DetailedSizing needs Exchange Online and is ignored in offline mode.' }
     $DetailedSizing = [switch]$false
+}
+
+# v2.0.1: -EntraIdGroup limits Exchange and OneDrive to the members of the named Entra ID group(s). Names or object IDs, comma-separated
+# or repeated. SharePoint and Teams cannot be split by user and are always whole-tenant.
+$scopeGroupNames = @()
+if ($EntraIdGroup) {
+    $scopeGroupNames = @($EntraIdGroup | ForEach-Object { ([string]$_) -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+}
+$ScopeActive = ($scopeGroupNames.Count -gt 0)
+if ($ScopeActive) {
+    if ($NoGroups) { throw '-EntraIdGroup needs Entra ID group membership (Group.Read.All). Remove -NoGroups.' }
+    if ($OfflinePath) { throw '-EntraIdGroup is not available in offline mode: offline runs have no directory access, so group membership cannot be read.' }
 }
 
 $ErrorActionPreference = 'Stop'
@@ -878,6 +926,47 @@ function Get-LicensePlan {
     return 'Other (unrecognized)'
 }
 
+function Resolve-ScopeGroups {
+    <#
+        v2.0.1 (-EntraIdGroup): resolves each requested Entra ID group (by display name, or by object ID when a name is ambiguous) and
+        reads its TRANSITIVE members (nested groups included), keeping user accounts only. Returns the group list for the report meta
+        and a case-insensitive set of member UPNs. Throws a clear message when a group is missing, ambiguous or has no user members.
+        Uses Graph REST (Invoke-MgGraphRequest) so no extra module is needed. Needs Group.Read.All, which is already requested unless -NoGroups was passed (that combination is rejected up front).
+    #>
+    param([Parameter(Mandatory)] [string[]] $Names)
+    $upnSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $groupList = [System.Collections.Generic.List[object]]::new()
+    foreach ($name in $Names) {
+        # Plain Graph REST via Invoke-MgGraphRequest (Microsoft.Graph.Authentication, already required): no extra module needed.
+        $found = @()
+        if ($name -match '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$') {
+            try { $found = @(Invoke-MgGraphRequest -Method GET -Uri ('https://graph.microsoft.com/v1.0/groups/' + $name + '?$select=id,displayName') -ErrorAction Stop) } catch { $found = @() }
+        } else {
+            $safe = [uri]::EscapeDataString($name.Replace("'", "''"))
+            $resp = Invoke-MgGraphRequest -Method GET -Uri ('https://graph.microsoft.com/v1.0/groups?$filter=displayName%20eq%20%27' + $safe + '%27&$select=id,displayName&$top=50') -ErrorAction Stop
+            $found = @($resp.value)
+        }
+        if ($found.Count -eq 0) { throw "-EntraIdGroup: no Entra ID group named '$name' was found. Check the spelling, or pass the group's object ID instead of its name." }
+        if ($found.Count -gt 1) { throw "-EntraIdGroup: '$name' matches $($found.Count) groups. Pass the group's object ID (Entra admin center > Groups > Overview > Object ID) instead of the name." }
+        $g = $found[0]
+        $count = 0
+        $uri = 'https://graph.microsoft.com/v1.0/groups/' + $g.id + '/transitiveMembers/microsoft.graph.user?$select=id,userPrincipalName&$top=999'
+        while ($uri) {
+            $page = Invoke-MgGraphRequest -Method GET -Uri $uri -ErrorAction Stop
+            foreach ($m in @($page.value)) {
+                $upn = [string]$m.userPrincipalName
+                if ($upn) { $count++; [void]$upnSet.Add($upn) }
+            }
+            $uri = $null
+            if ($page.ContainsKey('@odata.nextLink')) { $uri = [string]$page['@odata.nextLink'] }
+        }
+        if ($count -eq 0) { throw "-EntraIdGroup: group '$($g.displayName)' has no user members." }
+        Write-Host ("  {0,-40} {1,7:N0} users" -f $g.displayName, $count) -ForegroundColor Gray
+        $groupList.Add([ordered]@{ name = [string]$g.displayName; id = [string]$g.id; members = [int]$count })
+    }
+    return [PSCustomObject]@{ Groups = @($groupList); UpnSet = $upnSet }
+}
+
 function Add-UserEnrichment {
     param(
         [AllowEmptyCollection()] [Parameter(Mandatory)] [array]     $Data,
@@ -1299,6 +1388,39 @@ function Add-Tier {
     return $all
 }
 
+function Get-RecentWindowFactor {
+    # v2.0.1: windows up to 7 days scale the D7 signal linearly (unchanged from 2.0.0). Windows above 7 use the interpolated
+    # D7/D30 signal from Add-EffectiveRecent and need no extra scaling (factor 1). Mirrors getWindowFactor() in the JS engine.
+    param([double] $RecoveryWindowDays = 7)
+    if ($RecoveryWindowDays -le 7) { return ([math]::Max(0, $RecoveryWindowDays) / 7) }
+    return 1.0
+}
+
+function Add-EffectiveRecent {
+    <#
+        v2.0.1: effective recent-activity signal for the chosen recovery window. Up to 7 days it is the D7 value (the window
+        factor then scales it). Above 7 days it is interpolated linearly between the D7 and D30 report values for the object
+        (a daily-average change rate; Graph has no finer-than-day or per-item change telemetry). D30 is floored at D7 so the
+        signal never falls as the window grows. Writes -EffField; leaves the original D7/D30 fields untouched (the report embeds those).
+    #>
+    param(
+        [AllowEmptyCollection()] [Parameter(Mandatory)] [array] $Data,
+        [Parameter(Mandatory)] [string] $Field7d,
+        [Parameter(Mandatory)] [string] $Field30d,
+        [Parameter(Mandatory)] [string] $EffField,
+        [double] $RecoveryWindowDays = 7
+    )
+    foreach ($r in $Data) {
+        $r7 = [double]$r.$Field7d
+        $r30 = [double]$r.$Field30d
+        if ($r30 -lt $r7) { $r30 = $r7 }
+        $eff = $r7
+        if ($RecoveryWindowDays -gt 7) { $eff = $r7 + (($r30 - $r7) * ([math]::Min(30, $RecoveryWindowDays) - 7) / 23) }
+        $r | Add-Member -NotePropertyName $EffField -NotePropertyValue $eff -Force
+    }
+    return $Data
+}
+
 function Add-RecentDataEstimate {
     <#
         NEW v3.1.0. Estimates each object's "hot" (recently active) data
@@ -1577,6 +1699,8 @@ $script:EXBenchmark = @{
 
 function Resolve-RecoveryLicenseTier {
     param([string]$Requested, [double]$ObjectScale)
+    # v2.0.1: a scoped Preview run models only the scoped users, but the SharePoint/OneDrive restore tier follows the whole tenant.
+    if ($script:SpodScaleTenant -gt 0) { $ObjectScale = $script:SpodScaleTenant }
     if ($Requested -ne 'Auto') {
         return ($script:SPODTierTable | Where-Object { $_.Bucket -eq $Requested } | Select-Object -First 1)
     }
@@ -1687,7 +1811,7 @@ function Build-RecoveryModel {
         # live-adjustable. See the Methodology tab.
         [double] $RecoveryWindowDays = 7
     )
-    $windowFactor = [math]::Max(0, [math]::Min(7, $RecoveryWindowDays)) / 7
+    $windowFactor = Get-RecentWindowFactor -RecoveryWindowDays $RecoveryWindowDays
 
     $tierOrder = @('Critical Group 1','Critical Group 2','Critical Group 3','Group 4')
 
@@ -1916,9 +2040,9 @@ function Get-WholeTenantABRMinutes {
         [PSCustomObject]@{ ActiveCount = $active.Count; TotalItems = $totalItems; TotalStorage = $totalStorage; RecentItems = $recentItems; RecentStorage = $recentStorage }
     }
 
-    $spAgg = AggregateRecent -Rows $SharePoint -TotalItemField 'FileCount' -TotalStorageField 'StorageBytes' -RecentItemField 'ActiveFiles7d'
-    $odAgg = AggregateRecent -Rows $OneDrive   -TotalItemField 'FileCount' -TotalStorageField 'StorageBytes' -RecentItemField 'ViewedOrEditedCount7d'
-    $exAgg = AggregateRecent -Rows $Mailboxes  -TotalItemField 'ItemCount' -TotalStorageField 'StorageUsedMB' -RecentItemField 'SendRecvActivity7d'
+    $spAgg = AggregateRecent -Rows $SharePoint -TotalItemField 'FileCount' -TotalStorageField 'StorageBytes' -RecentItemField 'ActiveFilesEff'
+    $odAgg = AggregateRecent -Rows $OneDrive   -TotalItemField 'FileCount' -TotalStorageField 'StorageBytes' -RecentItemField 'ViewedOrEditedCountEff'
+    $exAgg = AggregateRecent -Rows $Mailboxes  -TotalItemField 'ItemCount' -TotalStorageField 'StorageUsedMB' -RecentItemField 'SendRecvActivityEff'
 
     $spAvgItemSize = if ($spAgg.TotalItems -gt 0) { $spAgg.TotalStorage / $spAgg.TotalItems } else { 0 }
     $odAvgItemSize = if ($odAgg.TotalItems -gt 0) { $odAgg.TotalStorage / $odAgg.TotalItems } else { 0 }
@@ -1965,11 +2089,14 @@ $script:OfflineInputs = @(
     @{ File = 'mailbox_usage.csv'; Key = 'User Principal Name';        Label = 'Mailbox usage (long period)';       Required = $true;  Days = 'Period' },
     @{ File = 'email_activity.csv'; Key = 'User Principal Name';       Label = 'Email activity (long period)';      Required = $true;  Days = 'Period' },
     @{ File = 'email_activity_7d.csv'; Key = 'User Principal Name';    Label = 'Email activity (7 days)';           Required = $true;  Days = 7 },
+    @{ File = 'email_activity_30d.csv'; Key = 'User Principal Name';   Label = 'Email activity (30 days)';          Required = $false; Days = 30 },
     @{ File = 'onedrive_usage.csv'; Key = 'Owner Principal Name';       Label = 'OneDrive usage (long period)';      Required = $true;  Days = 'Period' },
     @{ File = 'onedrive_activity.csv'; Key = 'User Principal Name';    Label = 'OneDrive activity (long period)';   Required = $true;  Days = 'Period' },
     @{ File = 'onedrive_activity_7d.csv'; Key = 'User Principal Name'; Label = 'OneDrive activity (7 days)';        Required = $true;  Days = 7 },
+    @{ File = 'onedrive_activity_30d.csv'; Key = 'User Principal Name'; Label = 'OneDrive activity (30 days)';      Required = $false; Days = 30 },
     @{ File = 'sharepoint_usage.csv'; Key = 'Site URL';     Label = 'SharePoint site usage (long period)'; Required = $true; Days = 'Period' },
     @{ File = 'sharepoint_usage_7d.csv'; Key = 'Site URL';  Label = 'SharePoint site usage (7 days)';    Required = $true;  Days = 7 },
+    @{ File = 'sharepoint_usage_30d.csv'; Key = 'Site URL'; Label = 'SharePoint site usage (30 days)';   Required = $false; Days = 30 },
     @{ File = 'teams_team_activity.csv'; Key = 'Team Id';  Label = 'Teams team activity (long period)'; Required = $false; Days = 'Period' }
 )
 
@@ -2132,10 +2259,12 @@ function Get-GraphReport {
         [Parameter(Mandatory)] [string] $OutFile,
         [Parameter(Mandatory)] [string] $Label,
         [int] $MaxAttempts = 4,
-        [int] $RetryDelaySeconds = 15
+        [int] $RetryDelaySeconds = 15,
+        [string] $FallbackUri = ''
     )
     if ($script:Offline) { Import-OfflineReport -Label $Label -OutFile $OutFile; return }
     $lastError = $null
+    $fallbackTried = $false
     for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
         $lastError = $null
         # A failed attempt can leave a zero-byte file behind; clear it so the next attempt starts clean.
@@ -2150,6 +2279,19 @@ function Get-GraphReport {
                 Write-Host ("  (${Label}: file downloaded fine despite a cosmetic progress-bar error - continuing)") -ForegroundColor DarkGray
             }
             return
+        }
+        # v2.0.1: the SDK's -OutFile download can fail before writing anything (PercentComplete overflow). Fetch the same report
+        # with a plain Graph request that has no progress bar instead, then keep going.
+        if ($FallbackUri -and -not $fallbackTried -and $lastError -and ([string]$lastError.Exception.Message -match 'PercentComplete')) {
+            $fallbackTried = $true
+            try {
+                $resp = Invoke-MgGraphRequest -Method GET -Uri $FallbackUri -OutputType HttpResponseMessage -ErrorAction Stop
+                [System.IO.File]::WriteAllBytes($OutFile, $resp.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult())
+                if ((Test-Path $OutFile) -and (Get-Item $OutFile).Length -gt 0) {
+                    Write-Host ("  (${Label}: SDK progress-bar error; downloaded with a direct Graph request instead - continuing)") -ForegroundColor DarkGray
+                    return
+                }
+            } catch { $lastError = $_ }
         }
         if ($attempt -lt $MaxAttempts) {
             $why = if ($lastError) { $lastError.Exception.Message } else { 'no error thrown, but no file (or an empty file) resulted' }
@@ -2344,10 +2486,13 @@ function Get-MailboxCriticality {
     # are tenant-wide per call, no way to scope by object), not a re-slice of
     # the $Period pull. See the Methodology tab.
     $activity7dFile = Join-Path $WorkDir 'raw_email_activity_7d.csv'
+    # v2.0.1: D30 pull so the recovery window can go up to 30 days (interpolated between D7 and D30 in Add-EffectiveRecent).
+    $activity30dFile = Join-Path $WorkDir 'raw_email_activity_30d.csv'
 
-    Get-GraphReport -Label 'Mailbox usage' -OutFile $usageFile -Download { Get-MgReportMailboxUsageDetail -Period $Period -OutFile $usageFile -ErrorAction Stop }
-    Get-GraphReport -Label 'Email activity' -OutFile $activityFile -Download { Get-MgReportEmailActivityUserDetail -Period $Period -OutFile $activityFile -ErrorAction Stop }
-    Get-GraphReport -Label 'Email activity (7-day, ABR)' -OutFile $activity7dFile -Download { Get-MgReportEmailActivityUserDetail -Period 'D7' -OutFile $activity7dFile -ErrorAction Stop }
+    Get-GraphReport -Label 'Mailbox usage' -OutFile $usageFile -Download { Get-MgReportMailboxUsageDetail -Period $Period -OutFile $usageFile -ErrorAction Stop } -FallbackUri ('https://graph.microsoft.com/v1.0/reports/getMailboxUsageDetail(period=''{0}'')' -f $Period)
+    Get-GraphReport -Label 'Email activity' -OutFile $activityFile -Download { Get-MgReportEmailActivityUserDetail -Period $Period -OutFile $activityFile -ErrorAction Stop } -FallbackUri ('https://graph.microsoft.com/v1.0/reports/getEmailActivityUserDetail(period=''{0}'')' -f $Period)
+    Get-GraphReport -Label 'Email activity (7-day, ABR)' -OutFile $activity7dFile -Download { Get-MgReportEmailActivityUserDetail -Period 'D7' -OutFile $activity7dFile -ErrorAction Stop } -FallbackUri ('https://graph.microsoft.com/v1.0/reports/getEmailActivityUserDetail(period=''{0}'')' -f 'D7')
+    Get-GraphReport -Label 'Email activity (30-day, ABR)' -OutFile $activity30dFile -Download { Get-MgReportEmailActivityUserDetail -Period 'D30' -OutFile $activity30dFile -ErrorAction Stop } -FallbackUri ('https://graph.microsoft.com/v1.0/reports/getEmailActivityUserDetail(period=''{0}'')' -f 'D30')
 
     $usage = Import-Csv $usageFile
     $activityIndex = @{}
@@ -2360,18 +2505,26 @@ function Get-MailboxCriticality {
         $upn = Get-ColumnValue $a @('User Principal Name') ''
         if ($upn) { $activity7dIndex[$upn] = $a }
     }
+    $activity30dIndex = @{}
+    foreach ($a in (Import-Csv $activity30dFile)) {
+        $upn = Get-ColumnValue $a @('User Principal Name') ''
+        if ($upn) { $activity30dIndex[$upn] = $a }
+    }
 
     $rows = foreach ($u in $usage) {
         $upn = Get-ColumnValue $u @('User Principal Name') ''
         if (-not $upn) { continue }
         $act = $activityIndex[$upn]
         $act7d = $activity7dIndex[$upn]
+        $act30d = $activity30dIndex[$upn]
 
         $sendCount    = if ($act) { [double](Get-ColumnValue $act @('Send Count') 0) } else { 0 }
         $receiveCount = if ($act) { [double](Get-ColumnValue $act @('Receive Count') 0) } else { 0 }
         $readCount    = if ($act) { [double](Get-ColumnValue $act @('Read Count') 0) } else { 0 }
         $sendCount7d    = if ($act7d) { [double](Get-ColumnValue $act7d @('Send Count') 0) } else { 0 }
         $receiveCount7d = if ($act7d) { [double](Get-ColumnValue $act7d @('Receive Count') 0) } else { 0 }
+        $sendCount30d    = if ($act30d) { [double](Get-ColumnValue $act30d @('Send Count') 0) } else { 0 }
+        $receiveCount30d = if ($act30d) { [double](Get-ColumnValue $act30d @('Receive Count') 0) } else { 0 }
         $itemCount    = [double](Get-ColumnValue $u @('Item Count') 0)
         $storageBytes = [double](Get-ColumnValue $u @('Storage Used (Byte)', 'Storage Used (Bytes)') 0)
         # NEW v3.0.0: real Exchange recipient type, straight from the mailbox
@@ -2413,6 +2566,7 @@ function Get-MailboxCriticality {
             # Feeds Add-RecentDataEstimate's hot-data slice, NOT scoring or
             # the TotalActivity dormancy check (both stay on $Period above).
             SendRecvActivity7d = $sendCount7d + $receiveCount7d
+            SendRecvActivity30d = $sendCount30d + $receiveCount30d
         }
     }
     # NEW: see ConvertTo-ReportRows's matching comment - if $usage has zero
@@ -2433,10 +2587,12 @@ function Get-OneDriveCriticality {
     # NEW: see Get-MailboxCriticality's header comment - ABR's hot-data
     # signal always uses D7, independent of -Period.
     $activity7dFile = Join-Path $WorkDir 'raw_onedrive_activity_7d.csv'
+    $activity30dFile = Join-Path $WorkDir 'raw_onedrive_activity_30d.csv'
 
-    Get-GraphReport -Label 'OneDrive usage' -OutFile $usageFile -Download { Get-MgReportOneDriveUsageAccountDetail -Period $Period -OutFile $usageFile -ErrorAction Stop }
-    Get-GraphReport -Label 'OneDrive activity' -OutFile $activityFile -Download { Get-MgReportOneDriveActivityUserDetail -Period $Period -OutFile $activityFile -ErrorAction Stop }
-    Get-GraphReport -Label 'OneDrive activity (7-day, ABR)' -OutFile $activity7dFile -Download { Get-MgReportOneDriveActivityUserDetail -Period 'D7' -OutFile $activity7dFile -ErrorAction Stop }
+    Get-GraphReport -Label 'OneDrive usage' -OutFile $usageFile -Download { Get-MgReportOneDriveUsageAccountDetail -Period $Period -OutFile $usageFile -ErrorAction Stop } -FallbackUri ('https://graph.microsoft.com/v1.0/reports/getOneDriveUsageAccountDetail(period=''{0}'')' -f $Period)
+    Get-GraphReport -Label 'OneDrive activity' -OutFile $activityFile -Download { Get-MgReportOneDriveActivityUserDetail -Period $Period -OutFile $activityFile -ErrorAction Stop } -FallbackUri ('https://graph.microsoft.com/v1.0/reports/getOneDriveActivityUserDetail(period=''{0}'')' -f $Period)
+    Get-GraphReport -Label 'OneDrive activity (7-day, ABR)' -OutFile $activity7dFile -Download { Get-MgReportOneDriveActivityUserDetail -Period 'D7' -OutFile $activity7dFile -ErrorAction Stop } -FallbackUri ('https://graph.microsoft.com/v1.0/reports/getOneDriveActivityUserDetail(period=''{0}'')' -f 'D7')
+    Get-GraphReport -Label 'OneDrive activity (30-day, ABR)' -OutFile $activity30dFile -Download { Get-MgReportOneDriveActivityUserDetail -Period 'D30' -OutFile $activity30dFile -ErrorAction Stop } -FallbackUri ('https://graph.microsoft.com/v1.0/reports/getOneDriveActivityUserDetail(period=''{0}'')' -f 'D30')
 
     $usage = Import-Csv $usageFile
     $activityIndex = @{}
@@ -2449,15 +2605,22 @@ function Get-OneDriveCriticality {
         $upn = Get-ColumnValue $a @('User Principal Name') ''
         if ($upn) { $activity7dIndex[$upn] = $a }
     }
+    $activity30dIndex = @{}
+    foreach ($a in (Import-Csv $activity30dFile)) {
+        $upn = Get-ColumnValue $a @('User Principal Name') ''
+        if ($upn) { $activity30dIndex[$upn] = $a }
+    }
 
     $rows = foreach ($u in $usage) {
         $upn = Get-ColumnValue $u @('Owner Principal Name') ''
         if (-not $upn) { continue }
         $act = $activityIndex[$upn]
         $act7d = $activity7dIndex[$upn]
+        $act30d = $activity30dIndex[$upn]
 
         $viewedEdited = if ($act) { [double](Get-ColumnValue $act @('Viewed Or Edited File Count') 0) } else { 0 }
         $viewedEdited7d = if ($act7d) { [double](Get-ColumnValue $act7d @('Viewed Or Edited File Count') 0) } else { 0 }
+        $viewedEdited30d = if ($act30d) { [double](Get-ColumnValue $act30d @('Viewed Or Edited File Count') 0) } else { 0 }
         $synced       = if ($act) { [double](Get-ColumnValue $act @('Synced File Count') 0) } else { 0 }
         $sharedInt    = if ($act) { [double](Get-ColumnValue $act @('Shared Internally File Count') 0) } else { 0 }
         $sharedExt    = if ($act) { [double](Get-ColumnValue $act @('Shared Externally File Count') 0) } else { 0 }
@@ -2482,6 +2645,7 @@ function Get-OneDriveCriticality {
             TotalActivity          = $viewedEdited + $synced + $sharedInt + $sharedExt
             # NEW: ABR-only signal, always D7 - see Get-MailboxCriticality.
             ViewedOrEditedCount7d  = $viewedEdited7d
+            ViewedOrEditedCount30d = $viewedEdited30d
         }
     }
     # NEW: see ConvertTo-ReportRows's matching comment - guard against the
@@ -2501,7 +2665,7 @@ function Get-SharePointCriticality {
     )
 
     $usageFile = Join-Path $WorkDir 'raw_sharepoint_usage.csv'
-    Get-GraphReport -Label 'SharePoint site usage' -OutFile $usageFile -Download { Get-MgReportSharePointSiteUsageDetail -Period $Period -OutFile $usageFile -ErrorAction Stop }
+    Get-GraphReport -Label 'SharePoint site usage' -OutFile $usageFile -Download { Get-MgReportSharePointSiteUsageDetail -Period $Period -OutFile $usageFile -ErrorAction Stop } -FallbackUri ('https://graph.microsoft.com/v1.0/reports/getSharePointSiteUsageDetail(period=''{0}'')' -f $Period)
     $usage = Import-Csv $usageFile
 
     # NEW: see Get-MailboxCriticality's header comment - ABR's hot-data
@@ -2510,11 +2674,18 @@ function Get-SharePointCriticality {
     # OneDrive, there's no separate activity report), so this is a second
     # call to the identical endpoint with Period=D7 instead of $Period.
     $usage7dFile = Join-Path $WorkDir 'raw_sharepoint_usage_7d.csv'
-    Get-GraphReport -Label 'SharePoint site usage (7-day, ABR)' -OutFile $usage7dFile -Download { Get-MgReportSharePointSiteUsageDetail -Period 'D7' -OutFile $usage7dFile -ErrorAction Stop }
+    $usage30dFile = Join-Path $WorkDir 'raw_sharepoint_usage_30d.csv'
+    Get-GraphReport -Label 'SharePoint site usage (7-day, ABR)' -OutFile $usage7dFile -Download { Get-MgReportSharePointSiteUsageDetail -Period 'D7' -OutFile $usage7dFile -ErrorAction Stop } -FallbackUri ('https://graph.microsoft.com/v1.0/reports/getSharePointSiteUsageDetail(period=''{0}'')' -f 'D7')
+    Get-GraphReport -Label 'SharePoint site usage (30-day, ABR)' -OutFile $usage30dFile -Download { Get-MgReportSharePointSiteUsageDetail -Period 'D30' -OutFile $usage30dFile -ErrorAction Stop } -FallbackUri ('https://graph.microsoft.com/v1.0/reports/getSharePointSiteUsageDetail(period=''{0}'')' -f 'D30')
     $usage7dIndex = @{}
     foreach ($s7 in (Import-Csv $usage7dFile)) {
         $key = Get-ColumnValue $s7 @('Site Id') ''
         if ($key) { $usage7dIndex[$key] = $s7 }
+    }
+    $usage30dIndex = @{}
+    foreach ($s30 in (Import-Csv $usage30dFile)) {
+        $key = Get-ColumnValue $s30 @('Site Id') ''
+        if ($key) { $usage30dIndex[$key] = $s30 }
     }
 
     $kept = [System.Collections.Generic.List[object]]::new()
@@ -2549,6 +2720,8 @@ function Get-SharePointCriticality {
         # e.g. created between the two report generations).
         $s7d = if ($siteId) { $usage7dIndex[$siteId] } else { $null }
         $activeFiles7d = if ($s7d) { [double](Get-ColumnValue $s7d @('Active File Count') 0) } else { 0 }
+        $s30d = if ($siteId) { $usage30dIndex[$siteId] } else { $null }
+        $activeFiles30d = if ($s30d) { [double](Get-ColumnValue $s30d @('Active File Count') 0) } else { 0 }
 
         $obj = [PSCustomObject]@{
             Workload         = 'SharePoint Site'
@@ -2568,6 +2741,7 @@ function Get-SharePointCriticality {
             PageViews        = $pageViews
             ActiveFiles      = $activeFiles
             ActiveFiles7d    = $activeFiles7d
+            ActiveFiles30d   = $activeFiles30d
             Storage          = [math]::Round($storageBytes / 1GB, 3)
             TotalActivity    = $pageViews + $activeFiles
             BreadthNote      = 'Traffic proxy only - not a unique-accessor count. See script header NOTES.'
@@ -2598,7 +2772,7 @@ function Get-TeamsCriticality {
     param([string]$Period, [string]$WorkDir)
 
     $teamFile = Join-Path $WorkDir 'raw_teams_team_activity.csv'
-    Get-GraphReport -Label 'Team activity' -OutFile $teamFile -Download { Get-MgReportTeamActivityDetail -Period $Period -OutFile $teamFile -ErrorAction Stop }
+    Get-GraphReport -Label 'Team activity' -OutFile $teamFile -Download { Get-MgReportTeamActivityDetail -Period $Period -OutFile $teamFile -ErrorAction Stop } -FallbackUri ('https://graph.microsoft.com/v1.0/reports/getTeamsTeamActivityDetail(period=''{0}'')' -f $Period)
     $teams = Import-Csv $teamFile
 
     $rows = foreach ($t in $teams) {
@@ -3628,6 +3802,91 @@ fieldset.locked-controls input, fieldset.locked-controls select, fieldset.locked
 .ins-chip.excl { border-color:var(--alert, #FB3A73); color:var(--alert, #FB3A73); }
 .ins-empty { color:var(--text-muted, #D9D9D9); font-style:italic; margin:.5rem 0 1rem; }
 
+/* ===== v2.0.1 Business Impact: exec strip + Business Impact tab. Theme tokens only (see ReportCss.css :root). ===== */
+.xs-chips { display:flex; flex-wrap:wrap; gap:10px; margin-top:12px; }
+.xs-chip { display:inline-flex; gap:.35rem; align-items:center; background:var(--bg-card, #122861); border:1px solid var(--border, #3A4A80); border-radius:999px; padding:.4rem .95rem; font-size:.85rem; color:var(--text-muted, #D9D9D9); cursor:pointer; }
+.xs-chip b { color:var(--text, #fff); }
+.xs-chip.warn { border-color:var(--warn, #FF5A2E); }
+.xs-chip:focus-visible { outline:2px solid var(--accent-cyan, #1BBCF3); outline-offset:2px; }
+
+.imp-strip { display:grid; grid-template-columns:minmax(260px, 1fr) minmax(0, 2fr); gap:16px; margin-top:16px; }
+.imp-card { background:var(--bg-card, #122861); border-radius:18px; padding:22px 24px; }
+.imp-snap[data-link] { cursor:pointer; }
+.imp-q { font-size:1.05rem; font-weight:800; line-height:1.3; color:var(--text, #fff); margin:0 0 .8rem; }
+.imp-big { font-size:clamp(2.2rem, 4.5vw, 3.2rem); font-weight:800; line-height:1; color:var(--accent-teal, #04CAB9); letter-spacing:-.02em; }
+.imp-cap { margin-top:8px; font-size:.92rem; color:var(--text-muted, #D9D9D9); line-height:1.45; }
+.imp-cap b { color:var(--text, #fff); }
+.imp-count { color:var(--text-muted, #D9D9D9); font-size:.85rem; }
+.imp-sub { margin-top:14px; font-size:.72rem; font-weight:700; text-transform:uppercase; letter-spacing:.06em; color:var(--text-muted, #D9D9D9); }
+.imp-chips { display:flex; flex-wrap:wrap; gap:6px; margin-top:6px; }
+.imp-chip { background:var(--bg-navy, #0A2547); border:1px solid var(--border, #3A4A80); border-radius:999px; padding:.2rem .7rem; font-size:.82rem; color:var(--text, #fff); }
+.imp-links { margin-top:14px; display:flex; gap:1.2rem; flex-wrap:wrap; }
+.imp-top-head { display:flex; justify-content:space-between; align-items:flex-start; gap:1rem; flex-wrap:wrap; }
+.imp-minis { display:grid; grid-template-columns:repeat(2, minmax(0, 1fr)); gap:12px; }
+.imp-mini { background:var(--bg-navy, #0A2547); border-radius:12px; padding:12px 14px; cursor:pointer; border:1px solid transparent; }
+.imp-mini:hover { border-color:var(--accent-teal, #04CAB9); }
+.imp-mini-h { font-size:.72rem; font-weight:800; text-transform:uppercase; letter-spacing:.06em; color:var(--accent-teal, #04CAB9); margin-bottom:.35rem; }
+.imp-mini ol { margin:0; padding-left:1.2rem; font-size:.88rem; }
+.imp-mini li { margin:.25rem 0; line-height:1.3; }
+.imp-li-name { font-weight:700; color:var(--text, #fff); }
+.imp-li-sub { display:block; font-size:.78rem; color:var(--text-muted, #D9D9D9); }
+.imp-li-none { list-style:none; margin-left:-1.2rem; color:var(--text-muted, #D9D9D9); font-style:italic; }
+.imp-auto { display:inline-block; font-size:.66rem; font-weight:700; padding:.05rem .45rem; border-radius:999px; border:1px solid var(--warn, #FF5A2E); color:var(--warn, #FF5A2E); white-space:nowrap; vertical-align:middle; }
+.imp-mask { display:inline-flex; align-items:center; gap:.4rem; font-size:.82rem; color:var(--text-muted, #D9D9D9); cursor:pointer; }
+.imp-mask input { accent-color:var(--accent-teal, #04CAB9); }
+.imp-toolbar { display:flex; align-items:center; gap:1rem; flex-wrap:wrap; margin:.2rem 0 1rem; }
+.imp-note { background:var(--bg-card, #122861); border-left:5px solid var(--accent-teal, #04CAB9); border-radius:8px; padding:.7rem 1rem; margin:0 0 1rem; font-size:.9rem; line-height:1.45; }
+.imp-note.warn { border-left-color:var(--warn, #FF5A2E); }
+.imp-section { margin:0 0 2rem; }
+.imp-sec-q { font-size:1.2rem; font-weight:800; margin:0 0 .2rem; color:var(--text, #fff); }
+.imp-sec-sub { font-size:.82rem; color:var(--text-muted, #D9D9D9); margin:0 0 .6rem; }
+.imp-id { font-size:.76rem; color:var(--text-muted, #D9D9D9); font-weight:400; }
+.imp-gchip { display:inline-block; font-size:.72rem; font-weight:800; padding:.1rem .55rem; border-radius:999px; white-space:nowrap; }
+.imp-prompts ol { margin:.3rem 0 0; padding-left:1.4rem; line-height:1.6; font-size:.98rem; }
+@media (max-width:860px) { .imp-strip { grid-template-columns:1fr; } .imp-minis { grid-template-columns:1fr; } }
+@media print { .imp-mask { display:none; } }
+.hdr-select { background:var(--bg-navy, #0A2547); color:var(--text, #fff); border:1px solid var(--border, #3A4A80); border-radius:6px; padding:.15rem .4rem; font:inherit; font-size:.85rem; }
+.xs-controls { margin-top:12px; display:flex; flex-direction:column; gap:.6rem; background:var(--bg-card, #122861); border-radius:14px; padding:14px 18px; }
+.xs-ctl { display:flex; flex-wrap:wrap; align-items:center; gap:.5rem 1rem; font-size:.9rem; color:var(--text, #fff); }
+.xs-ctl-l { display:inline-flex; align-items:center; gap:.45rem; cursor:pointer; font-weight:700; }
+.xs-ctl-r { color:var(--text-muted, #D9D9D9); }
+.xs-ctl input[type=checkbox] { accent-color:var(--accent-teal, #04CAB9); }
+.xs-ctl input[type=number] { width:80px; background:var(--bg-navy, #0A2547); border:1px solid var(--border, #3A4A80); border-radius:8px; color:var(--text, #fff); padding:.25rem .5rem; }
+.mbs-callout { border-left:5px solid var(--accent-cyan, #1BBCF3); background:var(--bg-navy, #0A2547); border-radius:8px; padding:.7rem 1rem; font-size:.9rem; line-height:1.5; color:var(--text-muted, #D9D9D9); }
+.mbs-callout b { color:var(--text, #fff); }
+.mbs-line2 { margin-top:.35rem; color:var(--text, #fff); }
+/* v2.0.1 compact exec controls (single wrapping row) and the MBS lane under the recovery ladder */
+.xs-controls { flex-direction:row; flex-wrap:wrap; align-items:center; gap:.4rem 1.6rem; padding:8px 16px; margin-top:10px; }
+.xs-ctl { font-size:.85rem; gap:.4rem .7rem; }
+.xs-ctl input[type=number] { width:64px; padding:.1rem .35rem; }
+.rl-mbs { position:relative; height:46px; margin:2px 4px 0; }
+.rl-mbs-track { position:absolute; top:10px; left:0; right:0; height:0; border-top:2px dashed var(--accent-cyan, #1BBCF3); opacity:.55; }
+.rl-mbs-pin { position:absolute; top:3px; width:12px; height:12px; background:var(--accent-cyan, #1BBCF3); transform:translateX(-50%) rotate(45deg); border-radius:2px; z-index:2; box-shadow:0 0 0 2px var(--surface, #fff); }
+.rl-mbs-t { position:absolute; top:20px; transform:translateX(-50%); width:max-content; max-width:min(560px, 92%); text-align:center; font-size:.78rem; line-height:1.3; color:var(--text-muted, #4A5560); }
+.rl-mbs-t b { color:var(--text, #1B2430); }
+.rl-mbs-pin.end, .rl-mbs-t.end { }
+.rl-mbs-t.end { transform:translateX(-100%); text-align:right; }
+.rl-mbs-t.start { transform:none; text-align:left; }
+.rl-mbs-pin.start { }
+.mbs-mini { display:inline-flex; align-items:center; gap:.35rem; font-size:.75rem; color:var(--text-muted, #4A5560); margin-left:auto; margin-right:.8rem; }
+.mbs-mini label { display:inline-flex; align-items:center; gap:.25rem; cursor:pointer; }
+.mbs-mini input[type=number] { width:48px; font-size:.75rem; padding:0 .25rem; background:var(--bg-navy, #fff); border:1px solid var(--border, #C9D1DB); border-radius:6px; color:var(--text, #1B2430); }
+.mbs-mini .info-btn, .mbs-mini button { transform:scale(.8); }
+.xs-ladder-r { display:inline-flex; flex-direction:column; align-items:flex-end; gap:.15rem; }
+.xs-ladder-r .mbs-mini { margin:0; font-size:.68rem; gap:.25rem; }
+.xs-ladder-r .mbs-mini input[type=number] { width:40px; font-size:.68rem; }
+.xs-ladder-r .mbs-mini input[type=checkbox] { transform:scale(.85); margin:0 .1rem 0 0; }
+.xs-ladder-r .mbs-mini .info-btn, .xs-ladder-r .mbs-mini button { transform:scale(.7); margin:-2px; }
+.scope-sp-mini { margin-left:auto; display:inline-flex; align-items:center; gap:.25rem; font-size:.68rem; color:var(--text-muted, #4A5560); cursor:pointer; }
+.scope-sp-mini input { transform:scale(.8); margin:0; accent-color:var(--accent-teal, #04CAB9); }
+/* scope row inside the ladder bubble, under the title */
+.xs-ladder-scope { margin:.1rem 0 .6rem; }
+.xs-ladder-scope .xs-ctl { font-size:.72rem; gap:.3rem .6rem; }
+.xs-ladder-scope .xs-ctl-l { font-size:.72rem; }
+.xs-ladder-scope .unit-btn { font-size:.7rem; padding:.1rem .5rem; }
+.xs-ladder-scope .info-btn, .xs-ladder-scope button.info-btn { transform:scale(.75); }
+.xs-ladder-scope .scope-sp-mini { font-size:.64rem; }
+
 '@
 
 #endregion
@@ -3781,9 +4040,22 @@ function rebuildTiers() {
   TIER_META[LOW_KEY] = { bg: lowGroupColor(), fg: "#011E3A", short: "Group " + (n + 1), role: "Low-activity objects", named: "Low-activity objects (Group " + (n + 1) + ")" };
   TIER_ORDER.push(LOW_KEY);
 }
+// v2.0.1: fixed RTO presets (cumulative hours for Groups 1/2/3) and the Auto bands by full-tenant Mass time. Mirrors the PowerShell
+// -RTOPreset Auto resolution: up to 3 days Compact, 3 to 10 days Standard, 10 to 45 days Enterprise, over 45 days Large.
+var RTO_PRESETS = { "Compact": [1, 2, 4], "Standard": [4, 24, 72], "Enterprise": [24, 120, 240], "Large": [72, 240, 480] };
+var RTO_PRESET_ORDER = ["Compact", "Standard", "Enterprise", "Large"];
+function rtoPresetLabel(p) { var h = RTO_PRESETS[p]; return h ? h.join("h / ") + "h" : "sized to tenant"; }
+function autoPresetForMin(min) {
+  if (min <= 4320) { return "Compact"; }
+  if (min <= 14400) { return "Standard"; }
+  if (min <= 64800) { return "Enterprise"; }
+  return "Large";
+}
 // Whole-tenant ABR (hot-data) time if every active object were one group - sizes the "Enterprise Plus" targets.
 function wholeTenantAbrMin() {
+  Object.keys(RECOVERY_FIELD_MAP).forEach(applyRecentWindow);
   var wf = getWindowFactor(), total = 0, scale = Math.max((DATA.workloads.sharepoint || []).length, (DATA.workloads.onedrive || []).length);
+  var scOv = (typeof scopeScaleOverride === "function") ? scopeScaleOverride() : null; if (scOv !== null) { scale = scOv; }
   var tier = resolveLicenseTier(state.recovery.licenseTier, scale);
   Object.keys(RECOVERY_FIELD_MAP).forEach(function (wl) {
     var f = RECOVERY_FIELD_MAP[wl], rows = DATA.workloads[wl] || [], items = 0, stor = 0, ri = 0, rs = 0, objs = 0;
@@ -3862,7 +4134,28 @@ var RECOVERY_FIELD_MAP = {
 // both call this same function rather than each computing windowFactor
 // inline. See the Methodology tab.
 function getWindowFactor() {
-  return Math.max(0, Math.min(7, state.recovery.windowDays || 0)) / 7;
+  // v2.0.1: up to 7 days the D7 signal is scaled linearly (unchanged). Above 7 days applyRecentWindow() has already replaced
+  // the recent field with the value interpolated between the D7 and D30 reports, so no further scaling is applied.
+  var w = Math.max(0, Math.min(maxWindowDays(), state.recovery.windowDays || 0));
+  return w <= 7 ? w / 7 : 1;
+}
+// v2.0.1: ABR can restore back 1 to 30 days. Graph usage reports only come as D7 and D30, so 8 to 30 days is a linear
+// interpolation between the two per object (a daily-average change rate). A run without the D30 reports (an offline run with
+// the 30-day exports missing) is limited to 7 days.
+var RECENT_FIELD_30 = { mailboxes:"SendRecvActivity30d", onedrive:"ViewedOrEditedCount30d", sharepoint:"ActiveFiles30d" };
+function maxWindowDays() { return (DATA.meta && DATA.meta.window30dAvailable === false) ? 7 : 30; }
+function effectiveWindowDays() { return Math.max(1, Math.min(maxWindowDays(), state.recovery.windowDays || 7)); }
+function applyRecentWindow(wlKey) {
+  var f7 = RECENT_FIELD[wlKey], f30 = RECENT_FIELD_30[wlKey];
+  if (!f7) { return; }
+  var w = Math.max(0, Math.min(maxWindowDays(), state.recovery.windowDays || 0));
+  (DATA.workloads[wlKey] || []).forEach(function (r) {
+    var m = r.metrics;
+    if (!m) { return; }
+    if (m._r7 === undefined) { m._r7 = parseFloat(m[f7]) || 0; m._r30 = parseFloat(m[f30]); }
+    var r7 = m._r7, r30 = isNaN(m._r30) ? r7 : Math.max(m._r30, r7);
+    m[f7] = (w <= 7) ? r7 : r7 + (r30 - r7) * (Math.min(30, w) - 7) / 23;
+  });
 }
 
 function assignBudgetTiers(active, itemField, storageField, recentField, avgItemSize, spodTier, workloadType, targetsMin, windowFactor) {
@@ -3944,7 +4237,7 @@ var state = {
   showAllRows: {},
   group1ShowAll: false,
   recovery: {
-    windowDays: DATA.meta.recoveryWindowDays, licenseTier: DATA.meta.recoveryLicenseTierRequested, costPerHour: DATA.meta.downtimeCostPerHour,
+    windowDays: DATA.meta.recoveryWindowDays, licenseTier: DATA.meta.recoveryLicenseTierRequested, costPerHour: DATA.meta.downtimeCostPerHour, currency: String(DATA.meta.currency || "USD").toUpperCase(),
     // NEW v3.0.0: RTO targets (hours), seeded from the resolved server-side
     // defaults. Live-adjustable in the Recovery tab; changing these triggers
     // a FULL retiering recompute (recomputeAll), not just a recovery-time
@@ -4072,6 +4365,7 @@ function computeHubSite(rows) {
 function computeScoresAndTiers(workloadKey) {
   var rows = DATA.workloads[workloadKey] || [];
   if (rows.length === 0) { return; }
+  applyRecentWindow(workloadKey);
   if (IS_PREVIEW || IS_SUMMARY) {
     // v2.0: Preview/Summary builds never re-score. The scoring population (every object in the
     // tenant) is not in the page - Groups 2-4 were stripped at generation time - so a client-side
@@ -4130,6 +4424,7 @@ function computeScoresAndTiers(workloadKey) {
     var wlTotalStorage = sumField(rows, recoveryFieldInfo.storageField);
     var avgItemSize = wlTotalItems > 0 ? wlTotalStorage / wlTotalItems : 0;
     var scale = Math.max((DATA.workloads.sharepoint || []).length, (DATA.workloads.onedrive || []).length);
+    var scOv2 = (typeof scopeScaleOverride === "function") ? scopeScaleOverride() : null; if (scOv2 !== null) { scale = scOv2; }
     var spodTier = resolveLicenseTier(state.recovery.licenseTier, scale);
     var targetsMin = state.recovery.groupHours.slice(0, groupN()).map(function (h) { return h * 60; });
     assignBudgetTiers(active, recoveryFieldInfo.itemField, recoveryFieldInfo.storageField, RECENT_FIELD[workloadKey], avgItemSize, spodTier, recoveryFieldInfo.type, targetsMin, getWindowFactor());
@@ -4305,15 +4600,18 @@ function tenantTotalsFor(wlKey, includeExcluded) {
   var f = RECOVERY_FIELDS[wlKey];
   if (DATA.tenantTotals && DATA.tenantTotals[wlKey]) {
     var t = DATA.tenantTotals[wlKey];
-    return { objectCount: t.objectCount || 0, itemCount: t.itemCount || 0, storage: t.storage || 0 };
+    return { objectCount: t.objectCount || 0, itemCount: t.itemCount || 0, storage: t.storage || 0, maxItemCount: t.maxItemCount || 0 };
   }
   if (!f) { return { objectCount: rows.length, itemCount: 0, storage: 0 }; }
   var kept = includeExcluded ? rows : rows.filter(function (r) { return !isExcludedRow(r); });
-  return { objectCount: kept.length, itemCount: sumField(kept, f.item), storage: sumField(kept, f.storage) };
+  var mx = 0; kept.forEach(function (r) { var v = parseFloat(r.metrics && r.metrics[f.item]) || 0; if (v > mx) { mx = v; } });
+  return { objectCount: kept.length, itemCount: sumField(kept, f.item), storage: sumField(kept, f.storage), maxItemCount: mx };
 }
 function tierSliceFor(wlKey, tierName) {
   var f = RECOVERY_FIELDS[wlKey];
   var rows = DATA.workloads[wlKey] || [];
+  // v2.0.1: a workload with no rows in the current view (SharePoint/Teams switched off, or a scoped view with none) is an empty slice, not a locked one.
+  if (!IS_SUMMARY && rows.length === 0 && (!IS_PREVIEW || tierName === "Critical Group 1")) { return { objectCount: 0, itemCount: 0, storage: 0, recentItemCount: 0, recentStorage: 0 }; }
   if (!IS_SUMMARY && rows.length > 0) {
     var anyTier = rows.some(function (r) { return r.Tier === tierName; });
     if (anyTier || !IS_PREVIEW || tierName === "Critical Group 1") {
@@ -4343,6 +4641,7 @@ function computeRecoveryModel() {
   var exAvg = exAll.itemCount > 0 ? exAll.storage / exAll.itemCount : 0;
 
   var scale = Math.max(spT.objectCount, odT.objectCount);
+  var scOv = (typeof scopeScaleOverride === "function") ? scopeScaleOverride() : null; if (scOv !== null) { scale = scOv; }
   var spodTier = resolveLicenseTier(state.recovery.licenseTier, scale);
 
   // v3.1.0: ABR time (cumSP/cumOD/cumEX) is now the RECENT/hot-scope
@@ -4350,14 +4649,14 @@ function computeRecoveryModel() {
   // of each tier's full data. Mass Recovery (cumSPObjs/... below) is
   // UNCHANGED: full-data cumulative-batch figure, since Mass Recovery has no
   // hot/cold distinction. See the Methodology tab.
-  // NEW: ABR's recent-data fields (RECENT_FIELD) are always real D7 counts,
-  // regardless of -Period. The live "Recovery window (days)" control (0-7)
-  // linearly scales that D7 baseline down for a shorter window - e.g. a
+  // NEW: ABR's recent-data fields (RECENT_FIELD) are real D7 counts (and D30 counts, v2.0.1),
+  // regardless of -Period. The live "Recovery window (days)" control (1-30)
+  // linearly scales that D7 baseline down for a shorter window (up to 7 days; 8-30 days interpolate D7 to D30, see applyRecentWindow) - e.g. a
   // 1-day window assumes 1/7 of the D7 activity happened in-scope. This is a
   // proportional estimate (Graph has no finer-than-day telemetry, and no
   // per-item change log at all), not a literal day-level figure - disclosed
   // in the Recovery tab copy. See the Methodology tab.
-  var windowFactor = Math.max(0, Math.min(7, state.recovery.windowDays || 0)) / 7;
+  var windowFactor = getWindowFactor();
 
   var cumSP = 0, cumOD = 0, cumEX = 0;
   var cumSPObjs = 0, cumSPItems = 0, cumSPStorage = 0;
@@ -4453,6 +4752,61 @@ function computeRecoveryModel() {
   };
 }
 
+// ---------------------------------------------------------------------------
+// v2.0.1 Microsoft 365 Backup (MBS) comparator. NOT Rubrik math and NOT part of the calibration block: an optional,
+// customer-editable reference line. MBS is modeled as ONE full restore at a flat aggregate rate (default 2 TB/hr; Microsoft
+// cites roughly 1 to 3 TB/hr at scale, measured with about 1,000 parallel restores of average-size objects). Byte-bound by
+// construction (the rate is TB/hr), so it is applied to protected storage; Teams has no storage of its own (it lives in
+// SharePoint and Exchange). Hours saved vs MBS never goes below zero.
+// ---------------------------------------------------------------------------
+var MBS_DEFAULT_TB_PER_HR = 2, MBS_LOW_TB_PER_HR = 1, MBS_HIGH_TB_PER_HR = 3, BYTES_PER_TB = 1099511627776;
+var mbsState = { on: false, tbPerHr: MBS_DEFAULT_TB_PER_HR };
+function mbsRate() { var r = parseFloat(mbsState.tbPerHr); return (isFinite(r) && r > 0) ? r : MBS_DEFAULT_TB_PER_HR; }
+function mbsMinutesFor(bytes, tbPerHr) { return (bytes > 0 && tbPerHr > 0) ? (bytes / (tbPerHr * BYTES_PER_TB)) * 60 : 0; }
+// Exchange MBS restore is item-bound per mailbox (Microsoft cites 100 to 500 items per mailbox per minute), not data-volume bound.
+// Time = the larger of (a) the biggest mailbox restoring on its own and (b) all items across the mailboxes restoring in parallel.
+// The parallel-mailbox count is not published; 1,000 matches the parallelism Microsoft cites for its bulk figure (assumption).
+var MBS_EX_ITEMS_PER_MBX_MIN = 200, MBS_EX_LOW = 100, MBS_EX_HIGH = 500, MBS_EX_PARALLEL = 1000;
+function mbsExchangeMinutes(items, maxItems, mailboxes, itemsPerMbxMin) {
+  if (!(items > 0) || !(itemsPerMbxMin > 0)) { return 0; }
+  var par = Math.max(1, Math.min(MBS_EX_PARALLEL, mailboxes || 1));
+  return Math.max((maxItems || 0) / itemsPerMbxMin, items / (itemsPerMbxMin * par));
+}
+// The workloads restore at the same time, so the tenant is back when the slowest one finishes (one point on the ladder).
+function computeMbsComparison(model) {
+  var spT = tenantTotalsFor("sharepoint"), odT = tenantTotalsFor("onedrive"), exT = tenantTotalsFor("mailboxes");
+  var rate = mbsRate();
+  var wl = [
+    { key: "ex", label: "Exchange", bytes: exT.storage * 1048576 },
+    { key: "od", label: "OneDrive", bytes: odT.storage },
+    { key: "sp", label: "SharePoint", bytes: spT.storage }
+  ];
+  var total = 0;
+  function minsAt(w, tb, exRate) { return w.key === "ex" ? mbsExchangeMinutes(exT.itemCount, exT.maxItemCount, exT.objectCount, exRate) : mbsMinutesFor(w.bytes, tb); }
+  var slowest = null, fast = 0, slow = 0, mbsTotal = 0;
+  wl.forEach(function (w) {
+    total += w.bytes;
+    w.mbsMin = minsAt(w, rate, MBS_EX_ITEMS_PER_MBX_MIN);
+    w.rubrikMassMin = (model.perWorkloadMassRecoveryMin && model.perWorkloadMassRecoveryMin[w.key]) || 0;
+    if (w.mbsMin > mbsTotal) { mbsTotal = w.mbsMin; slowest = w; }
+    fast = Math.max(fast, minsAt(w, MBS_HIGH_TB_PER_HR, MBS_EX_HIGH));
+    slow = Math.max(slow, minsAt(w, MBS_LOW_TB_PER_HR, MBS_EX_LOW));
+  });
+  var perHour = parseFloat(state.recovery.costPerHour) || 0;
+  var rows = critKeys().map(function (key, i) {
+    var m = model.milestones[key];
+    if (!m || m.locked) { return { tier: key, label: scopeName(i + 1), locked: true }; }
+    var saved = Math.max(0, mbsTotal - m.wallClockCumMin);
+    return { tier: key, label: scopeName(i + 1), locked: false, abrMin: m.wallClockCumMin, savedMin: saved, cost: (saved / 60) * perHour };
+  });
+  return {
+    rate: rate, totalBytes: total, workloads: wl, rows: rows, hasRate: perHour > 0,
+    mbsTotalMin: mbsTotal, slowestLabel: slowest ? slowest.label : "",
+    mbsFastMin: fast, mbsSlowMin: slow,
+    rubrikMassMin: model.fullRestoreMin
+  };
+}
+
 function fmtMin(min) {
   if (!isFinite(min) || min <= 0) { return "0 min"; }
   if (min < 60) { return Math.round(min) + " min"; }
@@ -4461,7 +4815,33 @@ function fmtMin(min) {
 }
 function fmtHours(min) { return (min / 60); }
 function fmtNum(n) { if (n === undefined || n === null || isNaN(n)) { return "0"; } return Math.round(n).toLocaleString(); }
-function fmtMoney(n) { if (n === undefined || n === null || isNaN(n)) { return "$0"; } return "$" + Math.round(n).toLocaleString(); }
+// v2.0.1: display currency is a LABEL only (no FX conversion). The customer types downtime cost per hour in the
+// selected currency. Default USD (meta.currency / -Currency). Amounts use the narrow symbol; labels show the ISO code.
+var CURRENCIES = [
+  ["USD", "US dollar"], ["EUR", "Euro"], ["GBP", "British pound"], ["CAD", "Canadian dollar"], ["AUD", "Australian dollar"],
+  ["NZD", "New Zealand dollar"], ["CHF", "Swiss franc"], ["JPY", "Japanese yen"], ["CNY", "Chinese yuan"], ["HKD", "Hong Kong dollar"],
+  ["SGD", "Singapore dollar"], ["INR", "Indian rupee"], ["KRW", "South Korean won"], ["BRL", "Brazilian real"], ["MXN", "Mexican peso"],
+  ["SEK", "Swedish krona"], ["NOK", "Norwegian krone"], ["DKK", "Danish krone"], ["ZAR", "South African rand"], ["AED", "UAE dirham"]
+];
+function currencyCode() {
+  var c = (typeof state !== "undefined" && state.recovery && state.recovery.currency) || (typeof DATA !== "undefined" && DATA.meta && DATA.meta.currency) || "USD";
+  return String(c).toUpperCase();
+}
+function currencySymbol() {
+  var code = currencyCode();
+  try {
+    var parts = new Intl.NumberFormat(undefined, { style: "currency", currency: code, currencyDisplay: "narrowSymbol" }).formatToParts(0);
+    for (var i = 0; i < parts.length; i++) { if (parts[i].type === "currency") { return parts[i].value; } }
+  } catch (e) {}
+  return code;
+}
+function fmtMoney(n) {
+  if (n === undefined || n === null || isNaN(n)) { n = 0; }
+  var code = currencyCode();
+  try {
+    return new Intl.NumberFormat(undefined, { style: "currency", currency: code, currencyDisplay: "narrowSymbol", maximumFractionDigits: 0 }).format(Math.round(n));
+  } catch (e) { return code + " " + Math.round(n).toLocaleString(); }
+}
 // NEW: Sizing tab - bytes to GB, matching the report's existing StorageUsedGB
 // convention (PowerShell's binary 1GB = 1073741824), not decimal.
 function fmtGB(bytes) { if (!bytes || isNaN(bytes)) { return "0.00"; } return (bytes / 1073741824).toFixed(2); }
@@ -4544,6 +4924,10 @@ function setTheme(name) {
   try { window.localStorage.setItem("m365Theme", name === "dark" ? "dark" : "light"); } catch (e) {}
   renderHeaderExtras();
 }
+function setCurrency(code) {
+  state.recovery.currency = String(code || "USD").toUpperCase();
+  recomputeAll();
+}
 function renderHeaderExtras() {
   var cal = document.getElementById("hdr-calib");
   if (cal) {
@@ -4555,6 +4939,12 @@ function renderHeaderExtras() {
     th.innerHTML = 'Theme: <span class="unit-toggle" role="group" aria-label="Color theme">' +
       '<button type="button" class="unit-btn' + (cur === "light" ? " active" : "") + '" onclick="setTheme(\'light\')" aria-pressed="' + (cur === "light") + '">Light</button>' +
       '<button type="button" class="unit-btn' + (cur === "dark" ? " active" : "") + '" onclick="setTheme(\'dark\')" aria-pressed="' + (cur === "dark") + '">Dark</button></span>';
+  }
+  var cu = document.getElementById("hdr-currency");
+  if (cu) {
+    var cc = currencyCode();
+    cu.innerHTML = 'Currency: <select class="hdr-select" aria-label="Currency for downtime cost" onchange="setCurrency(this.value)">' +
+      CURRENCIES.map(function (c) { return '<option value="' + c[0] + '"' + (c[0] === cc ? " selected" : "") + ' title="' + c[1] + '">' + c[0] + '</option>'; }).join("") + '</select>';
   }
   var el = document.getElementById("hdr-unit");
   if (!el) { return; }
@@ -4897,7 +5287,7 @@ var INSIGHT_FLAGS = {
   "concentration":        { label: "Large share of workload",      tile: "Large share of a workload", impact: "One object that holds a big share of a workload can move that workload's totals by itself.", excl: true },
   "long-pole-abr":        { label: "Slow to restore (ABR)",        tile: "Sets the pace for ABR",     impact: "Its group is only fully back when this object finishes." , excl: false },
   "long-pole-mass":       { label: "Slow to restore (Mass)",       tile: "Sets the pace for Mass",    impact: "A whole-tenant restore is only finished when this object finishes.", excl: false },
-  "high-recent-change":   { label: "Heavy recent change",          tile: "Heavy recent change",       impact: "The more that changed in the last 7 days, the longer ABR takes for this object.", excl: false },
+  "high-recent-change":   { label: "Heavy recent change",          tile: "Heavy recent change",       impact: "The more that changed in your recent-data window, the longer ABR takes for this object.", excl: false },
   "critical-lower-group": { label: "Looks critical, lower group",  tile: "Looks critical, lower group", impact: "Its score is in the top 10% of its workload but it is not in Group 1 or 2. Worth a manual check.", excl: false },
   "near-mailbox-limit":   { label: "Near mailbox limit",           tile: "Near mailbox limit",        impact: "A full mailbox is the slowest kind to restore and a growth risk.", excl: false }
 };
@@ -5001,7 +5391,8 @@ function computeInsights() {
 
   // ---- pass 2: long poles, against the pooled times of the (exclusion-aware) headline model ----
   var model = computeRecoveryModel();
-  var spodTier = resolveLicenseTier(state.recovery.licenseTier, Math.max(tenantTotalsFor("sharepoint").objectCount, tenantTotalsFor("onedrive").objectCount));
+  var scOvI = (typeof scopeScaleOverride === "function") ? scopeScaleOverride() : null;
+  var spodTier = resolveLicenseTier(state.recovery.licenseTier, scOvI !== null ? scOvI : Math.max(tenantTotalsFor("sharepoint").objectCount, tenantTotalsFor("onedrive").objectCount));
   var wf = getWindowFactor();
   INSIGHT_WL.forEach(function (wl) {
     var c = ctxs[wl];
@@ -5094,7 +5485,7 @@ function insightReason(wl, e, base, meta, model) {
   }
   if (has("long-pole-abr")) {
     var pooledAbr = model.milestones[row.Tier] && !model.milestones[row.Tier].locked ? model.milestones[row.Tier][meta.key].timeMin : 0;
-    var txt = "Restoring just its last 7 days of changes takes roughly " + insightTimeRange(e, wl, true) + ", longer than the " + fmtMin(pooledAbr) + " estimated for its whole group, so it sets the pace for ABR.";
+    var txt = "Restoring just its last " + effectiveWindowDays() + " days of changes takes roughly " + insightTimeRange(e, wl, true) + ", longer than the " + fmtMin(pooledAbr) + " estimated for its whole group, so it sets the pace for ABR.";
     if (wl !== "mailboxes") { txt += " How many parallel restores one " + meta.one + " can use is still being confirmed, hence the range."; }
     parts.push(txt);
   }
@@ -5105,7 +5496,7 @@ function insightReason(wl, e, base, meta, model) {
     parts.push(txt2);
   }
   if (has("high-recent-change")) {
-    parts.push(insightCount(e.recent) + " items changed in the last 7 days; 99% of " + cmp + " saw fewer than " + fmtNum(base.recentP99) + ". The more that changed recently, the longer ABR takes for this " + meta.one + ".");
+    parts.push(insightCount(e.recent) + " items changed in the last " + effectiveWindowDays() + " days; 99% of " + cmp + " saw fewer than " + fmtNum(base.recentP99) + ". The more that changed recently, the longer ABR takes for this " + meta.one + ".");
   }
   if (has("critical-lower-group")) {
     parts.push("Its criticality score is in the top 10% of " + meta.yours + " but it sits in " + insightTierShort(row) + ". Consider whether it belongs in a higher group.");
@@ -5186,7 +5577,7 @@ function getInsightsSummary() {
       case "concentration": title = g.count + " " + noun + (g.count === 1 ? " holds" : " hold") + " a large share of all " + m.plural; detail = "One object can move the whole workload's recovery estimate."; break;
       case "long-pole-abr": title = g.count + " " + noun + (g.count === 1 ? " sets" : " set") + " the pace for ABR in its group"; detail = "Its group is only fully back when the slowest object finishes."; break;
       case "long-pole-mass": title = g.count + " " + noun + (g.count === 1 ? " sets" : " set") + " the pace for a whole-tenant restore"; detail = "A full restore is only finished when the slowest object finishes."; break;
-      case "high-recent-change": title = g.count + " " + noun + " changed far more than usual in the last 7 days"; detail = "More recent change means more for ABR to restore first."; break;
+      case "high-recent-change": title = g.count + " " + noun + " changed far more than usual in the last " + effectiveWindowDays() + " days"; detail = "More recent change means more for ABR to restore first."; break;
       case "critical-lower-group": title = g.count + " " + noun + (g.count === 1 ? " looks" : " look") + " critical but " + (g.count === 1 ? "sits" : "sit") + " in a lower group"; detail = "Worth a manual check on the Groups & Recovery Model tab."; break;
       default: title = g.count + " " + noun + (g.count === 1 ? " is" : " are") + " near the mailbox limit"; detail = "A full mailbox is the slowest kind to restore and a growth risk.";
     }
@@ -5252,7 +5643,7 @@ var INSIGHT_COLS = [
   { key: "why", label: "Why it is flagged", type: "text", get: function (e) { return e.reason; } },
   { key: "storage", label: "Storage", type: "num", cls: "num", get: function (e) { return e.storageBytes; } },
   { key: "items", label: "Items", type: "num", cls: "num", get: function (e) { return e.items; } },
-  { key: "recent", label: "Changed in last 7 days", type: "num", cls: "num", get: function (e) { return e.recent; } },
+  { key: "recent", label: "Changed in recent-data window", type: "num", cls: "num", get: function (e) { return e.recent; } },
   { key: "group", label: "Group", type: "text", get: function (e) { return insightTierShort(e.row); } },
   { key: "time", label: "Est. time to restore on its own", type: "num", cls: "num", get: function (e) { return e.singleObjectMinHigh; } },
   { key: "excl", label: "In headline estimates?", type: "text", get: function (e) { return e.excluded ? (state.insights.exclude ? "Excluded" : "Included") : "Included"; } }
@@ -5298,7 +5689,7 @@ function insightsTableHtml() {
 function insightsBaselineHtml() {
   var h = '<h3>Your baseline</h3><p class="ins-sub">' + (IS_PREVIEW ? "Medians and percentiles compared with other Group 1 objects." : "Each workload is compared with its own objects. These are the numbers &quot;abnormal&quot; is measured against.") + "</p>";
   h += '<div class="table-wrap"><table class="ins-base-table"><thead><tr><th>Workload</th><th class="num">Objects</th><th class="num">' + storageHeader("Median") + '</th><th class="num">' + storageHeader("95th pct.") + '</th><th class="num">' + storageHeader("99th pct.") + '</th>' +
-    '<th class="num">Median items</th><th class="num">95th pct. items</th><th class="num">99th pct. items</th><th class="num">99th pct. 7-day change</th></tr></thead><tbody>';
+    '<th class="num">Median items</th><th class="num">95th pct. items</th><th class="num">99th pct. items</th><th class="num">99th pct. recent change</th></tr></thead><tbody>';
   INSIGHT_WL.forEach(function (wl) {
     var b = INSIGHTS.baselines[wl];
     if (!b) { return; }
@@ -5378,6 +5769,8 @@ function execStorageBytesOf(wlKey, storageField) {
 // Totals for one workload in one tier. Returns null when that tier is not in the page (Preview Groups 2-4).
 function execWlTier(wlKey, tierName) {
   var rows = DATA.workloads[wlKey] || [];
+  // v2.0.1: a workload with no rows in the current view (SharePoint/Teams switched off on a scoped run) is empty, not locked.
+  if (!IS_SUMMARY && rows.length === 0 && (!IS_PREVIEW || tierName === "Critical Group 1")) { return { objectCount: 0, storageBytes: 0, activity: 0, itemCount: 0 }; }
   if (!IS_SUMMARY && rows.length > 0) {
     var any = false, n = 0, bytes = 0, act = 0, items = 0;
     rows.forEach(function (r) {
@@ -5484,7 +5877,7 @@ function execGroup1Profile() {
   });
   function top(map, keyName) {
     return Object.keys(map).map(function (k) { var o = { count: map[k] }; o[keyName] = k; return o; })
-      .sort(function (a, b) { return b.count - a.count || (a[keyName] < b[keyName] ? -1 : 1); }).slice(0, 8);
+      .sort(function (a, b) { return b.count - a.count || (a[keyName] < b[keyName] ? -1 : 1); }).slice(0, 12);
   }
   return { people: Object.keys(people).length, departments: top(deptCount, "name"), titles: top(titleCount, "keyword"), available: true };
 }
@@ -5536,7 +5929,8 @@ function exportGroup1Csv() {
 function execConstraints(model) {
   var out = [];
   var spT = tenantTotalsFor("sharepoint"), odT = tenantTotalsFor("onedrive"), exT = tenantTotalsFor("mailboxes");
-  var spodTier = resolveLicenseTier(state.recovery.licenseTier, Math.max(spT.objectCount, odT.objectCount));
+  var scOvX = (typeof scopeScaleOverride === "function") ? scopeScaleOverride() : null;
+  var spodTier = resolveLicenseTier(state.recovery.licenseTier, scOvX !== null ? scOvX : Math.max(spT.objectCount, odT.objectCount));
   function spod(label, key, t, rate, massMin) {
     if (t.objectCount <= 0) { return; }
     var ipm = Math.min(t.objectCount, spodTier.Parallelism) * rate;
@@ -5591,7 +5985,7 @@ function exBlockFast(c) {
 
 function exBlockWorth(c) {
   var ca = c.ca, r1 = ca.rows[0], r2 = ca.rows[1], r3 = ca.rows[groupN() - 1];
-  var rateInput = '<label class="ex2-rate">Downtime cost per hour (USD) <input type="number" min="0" step="100" id="exec-cost-input" value="' + (ca.perHour || 0) + '" onchange="onExecCostChange(this.value)" aria-label="Estimated downtime cost per hour in dollars"></label>';
+  var rateInput = '<label class="ex2-rate">Downtime cost per hour (' + currencyCode() + ') <input type="number" min="0" step="100" id="exec-cost-input" value="' + (ca.perHour || 0) + '" onchange="onExecCostChange(this.value)" aria-label="Estimated downtime cost per hour in ' + currencyCode() + '"></label>';
   var big = r1.locked ? exLocked() : fmtSaved(r1.savedMin);
   var dollars;
   if (r1.locked) { dollars = exLocked(); }
@@ -5726,7 +6120,8 @@ function exBlockNext() {
 }
 
 // ---------------------------------------------------------------------------
-// v2.0 Executive Summary: three numbers, one ladder, two status pills. Everything else lives on the Report tab.
+// v2.0 Executive Summary: three numbers, one ladder, two status chips, then the "what is at stake" strip (ReportJsImpact.js).
+// Everything else lives on the Report tab and the Business Impact tab. xsPills() below is kept only for reference; it is no longer rendered.
 // ---------------------------------------------------------------------------
 var REC_NOW = new Date(); // "if recovery started now": dates in the ladder and calendar run from when the page was opened
 function recAt(min) { return new Date(REC_NOW.getTime() + min * 60000); }
@@ -5749,7 +6144,7 @@ function xsTileWorth(c) {
   var money = ca.hasRate ? ('<div class="xs-money">' + fmtMoney(r1.cost) + ' cost avoided</div>') : '';
   return '<section class="xs-tile xs-mint" id="exec-worth"><div class="xs-big">' + big + '</div>' +
     '<div class="xs-cap">of downtime avoided to reach Group 1 ' + infoBtn("cost-avoided", "How we estimate cost avoided") + '</div>' + money +
-    '<label class="xs-rate">At $ <input type="number" min="0" step="100" id="exec-cost-input" value="' + (ca.perHour || "") + '" placeholder="per hour" onchange="onExecCostChange(this.value)" aria-label="Estimated downtime cost per hour in US dollars"></label></section>';
+    '<label class="xs-rate">At ' + esc(currencySymbol()) + ' <input type="number" min="0" step="100" id="exec-cost-input" value="' + (ca.perHour || "") + '" placeholder="per hour" onchange="onExecCostChange(this.value)" aria-label="Estimated downtime cost per hour in ' + currencyCode() + '" title="Enter the cost in the currency shown. No conversion is applied."></label></section>';
 }
 function xsTileConc(c) {
   var conc = c.conc;
@@ -5776,8 +6171,9 @@ function xlTicks(totalMin) {
 }
 function xsLadderHtml(c) {
   var ladder = buildRecoveryLadderHtml(c.model);
-  var head = '<div class="xs-ladder-h2"><span class="rl-title">Recovery Ladder</span> ' + exLink("report:report-calendar", "See it on a calendar") + '</div>';
-  return '<section class="recovery-ladder" id="exec-ladder">' + head + ladder.replace('<div class="recovery-ladder">', '<div class="rl-inner">') + '</section>';
+  var head = '<div class="xs-ladder-h2"><span class="rl-title">Recovery Ladder</span> <span class="xs-ladder-r">' + exLink("report:report-calendar", "See it on a calendar") + (typeof mbsMiniHtml === "function" ? mbsMiniHtml() : "") + '</span></div>';
+  var sc = (typeof scopeControlsHtml === "function") ? scopeControlsHtml() : "";
+  return '<section class="recovery-ladder" id="exec-ladder">' + head + (sc ? '<div class="xs-ladder-scope" id="exec-controls">' + sc + '</div>' : '') + ladder.replace('<div class="recovery-ladder">', '<div class="rl-inner">') + '</section>';
 }
 
 function xsPills(c) {
@@ -5810,7 +6206,7 @@ function renderExecLean() {
   var c = { model: model, g1: g1, ca: computeCostAvoided(model), conc: execConcentration(), profile: execGroup1Profile() };
   el.innerHTML =
     '<div class="xs-hero">' + xsTileFast(c) + xsTileWorth(c) + xsTileConc(c) + '</div>' +
-    xsLadderHtml(c) + xsPills(c) +
+    xsLadderHtml(c) + xsAtStake(c) +
     '<div class="xs-foot"><span>This is the one-screen version. Everything behind it is one click away.</span> ' + exLink("report", "Open the full report") + '</div>';
 }
 
@@ -5945,12 +6341,37 @@ function buildRecoveryLadderHtml(model) {
     noteHtml += '<div class="rl-note rl-more">The ladder shows Groups 1-3. <b>Groups 4-' + groupN() + '</b> follow with ABR' + (gN && !gN.locked ? ' (' + esc(scopeName(groupN())) + ' online in <b>' + fmtMin(gN.wallClockCumMin) + '</b>)' : '') + ' and are listed with their own times in ' + exLink("report:report-by-group", "Recovery by group") + '.</div>';
   }
 
+  // v2.0.1: optional Microsoft 365 Backup (MBS) lane on the same axis. The axis is piecewise (Groups 1-3 to scale, the rest elastic),
+  // so the MBS time is placed by interpolating between the same anchor points the ladder itself uses.
+  var mbsLane = "";
+  if (typeof mbsState !== "undefined" && mbsState.on && typeof computeMbsComparison === "function") {
+    var mc = computeMbsComparison(model);
+    if (mc && mc.totalBytes > 0 && mc.mbsTotalMin > 0) {
+      var anch = [{ t: 0, p: 0 }];
+      milestones.forEach(function (m, i) { anch.push({ t: m.cumMin, p: abrPos[i] }); });
+      if (showG13) { anch.push({ t: g13Mass, p: g4start }); }
+      anch.push({ t: full, p: 100 });
+      var tm = mc.mbsTotalMin, mp = 100, beyond = tm > full;
+      if (!beyond) {
+        for (var ai = 1; ai < anch.length; ai++) {
+          if (tm <= anch[ai].t) { var a0 = anch[ai - 1], a1 = anch[ai]; mp = a0.p + (a1.p - a0.p) * ((tm - a0.t) / Math.max(1e-9, a1.t - a0.t)); break; }
+        }
+      }
+      var r1 = mc.rows && mc.rows[0];
+      var sooner = (r1 && !r1.locked && r1.savedMin > 0) ? ' ABR has Group 1 back <b>' + fmtSaved(r1.savedMin) + '</b> sooner.' : '';
+      var mlabel = 'Microsoft 365 Backup' + (mc.slowestLabel ? ' (slowest workload: ' + mc.slowestLabel + ')' : '') + ': whole tenant in <b>' + fmtMin(tm) + '</b>' + (beyond ? ' (slower than Rubrik Mass Recovery)' : '') + '.' + sooner;
+      var edge = mp > 50 ? " end" : (mp < 25 ? " start" : "");
+      mbsLane = '<div class="rl-mbs"><div class="rl-mbs-track"></div><div class="rl-mbs-pin' + edge + '" style="left:' + mp + '%;"></div>' +
+        '<div class="rl-mbs-t' + edge + '" style="left:' + mp + '%;">' + mlabel + '</div></div>';
+    }
+  }
   return '<div class="recovery-ladder">' +
     '<div class="rl-sub">' + esc(ladderScope) + ' are drawn to scale against each other, and ' + esc(lowN) + ' is sized against them. Mass recovery in the middle is not to scale (&asymp;).</div>' +
     '<div class="rl-track-wrap">' +
       '<div class="rl-track">' + segHtml + '</div>' +
       flagsHtml +
     '</div>' +
+    mbsLane +
     noteHtml +
   '</div>';
 }
@@ -6046,7 +6467,7 @@ function reportDataQualityHtml() {
     rowsHtml.push('<tr><td>' + esc(area) + '</td><td><span class="ex2-badge ' + (ok === true ? "ok" : (ok === false ? "bad" : "neutral")) + '">' + esc(status) + '</span></td><td>' + detail + '</td></tr>');
   }
   var counts = WORKLOAD_DEFS.map(function (wd) { return wd.label + ": " + fmtNum(execWlTenant(wd.key).objectCount); }).join(" &middot; ");
-  add("Lookback period", periodDays() + " days", "Usage reports were pulled for the last " + periodDays() + " days. Group 4 means little to no activity in that window. The 7-day recent-activity window used for ABR is always collected separately.", true);
+  add("Lookback period", periodDays() + " days", "Usage reports were pulled for the last " + periodDays() + " days. Group 4 means little to no activity in that window. The recent-activity window used for ABR (7 and 30 days) is always collected separately.", true);
   add("Objects collected", "Collected", counts, true);
   var zero = WORKLOAD_DEFS.filter(function (wd) { return execWlTenant(wd.key).objectCount === 0; }).map(function (wd) { return wd.label; });
   if (zero.length) { add("Workloads with no data", zero.join(", "), "No objects were returned for these workloads (not licensed, not in use, or the report returned nothing). They contribute nothing to the figures.", null); }
@@ -6205,12 +6626,12 @@ function reportDriversHtml() {
   var model = computeRecoveryModel();
   var items = [];
   items.push(['Usage lookback', periodDays() + ' days', 'Set when the script ran (-Period). Decides who lands in ' + lowName() + '.', null]);
-  items.push(['Recent-data window', state.recovery.windowDays + ' days', 'How much recent data ABR restores first (maximum 7).', "groups:grp-controls"]);
+  items.push(['Recent-data window', state.recovery.windowDays + ' days', 'How much recent data ABR restores first (1 to 30 days).', "groups:grp-controls"]);
   items.push(['Recovery Window (RTO) targets', (groupN() > 4 ? state.recovery.group1Hours + ' ... ' + groupHoursOf(groupN()) : state.recovery.groupHours.slice(0, groupN()).join(' / ')) + ' hr', groupN() + ' criticality groups, cumulative. They move the group boundaries.', "groups:grp-controls"]);
   var cells = items.map(function (x) {
     return '<div class="rep-driver"' + (x[3] ? ' ' + navAttr(x[3]) : '') + '><div class="rep-driver-label">' + x[0] + '</div><div class="rep-driver-val">' + x[1] + '</div><div class="rep-driver-note">' + x[2] + '</div></div>';
   }).join("");
-  var live = '<div class="rep-live"><label class="ex2-rate">Downtime cost per hour (USD) <input type="number" min="0" step="100" id="rep-cost-input" value="' + (parseFloat(state.recovery.costPerHour) || 0) + '" onchange="onExecCostChange(this.value)"></label>';
+  var live = '<div class="rep-live"><label class="ex2-rate">Downtime cost per hour (' + currencyCode() + ') <input type="number" min="0" step="100" id="rep-cost-input" value="' + (parseFloat(state.recovery.costPerHour) || 0) + '" onchange="onExecCostChange(this.value)"></label>';
   if (ins && ins.excludedCount > 0) {
     var on = !!state.insights.exclude;
     live += ' <span class="rep-toggle">Abnormal objects (' + fmtNum(ins.excludedCount) + '): <button type="button" class="ins-toggle-btn' + (on ? " active" : "") + '" aria-pressed="' + on + '" onclick="setExcludeOutliers(true)">Exclude</button><button type="button" class="ins-toggle-btn' + (on ? "" : " active") + '" aria-pressed="' + (!on) + '" onclick="setExcludeOutliers(false)">Include</button> <span class="linkout" ' + navAttr("insights:insights-table") + '>See which objects &rarr;</span></span>';
@@ -6236,7 +6657,7 @@ function runReportScenarios() {
   var defs = [];
   function sameHours(h) { return h.length === keep.g.length && h.every(function (v, i) { return v === keep.g[i]; }); }
   [1, 3, 7].forEach(function (d) { defs.push({ label: "Recent-data window " + d + " day" + (d === 1 ? "" : "s"), w: d, g: keep.g.slice(), current: d === keep.w }); });
-  var presetDefs = groupN() === 3 ? [["Standard targets (4 / 24 / 72 hr)", [4, 24, 72]], ["Enterprise targets (24 / 120 / 240 hr)", [24, 120, 240]]] : [];
+  var presetDefs = groupN() === 3 ? RTO_PRESET_ORDER.map(function (p) { return [p + " targets (" + RTO_PRESETS[p].join(" / ") + " hr)", RTO_PRESETS[p].slice()]; }) : [];
   presetDefs.push(["Enterprise Plus targets (sized to tenant)", enterprisePlusHours(groupN())]);
   presetDefs.forEach(function (p) { defs.push({ label: p[0], w: keep.w, g: p[1], current: sameHours(p[1]) }); });
   var rows = [];
@@ -6366,7 +6787,7 @@ function renderExecSummary() {
   function put(id, html) { var el = document.getElementById(id); if (el) { el.innerHTML = html; } }
   if (!(model.fullRestoreMin > 0) || !g1) {
     put("report-verdict", '<div class="exec-hero-note">No objects with recent activity were found, so there is no recovery time to report yet.</div>');
-    ["report-case", "report-by-group", "report-calendar", "report-drivers", "report-sensitivity", "report-concentration", "report-g1list", "report-rto", "report-risks", "report-decisions"].forEach(function (id) { put(id, ""); });
+    ["report-case", "report-by-group", "report-calendar", "report-mbs", "report-drivers", "report-sensitivity", "report-concentration", "report-g1list", "report-rto", "report-risks", "report-decisions"].forEach(function (id) { put(id, ""); });
   } else {
     var ca = computeCostAvoided(model);
     var conc = execConcentration();
@@ -6378,6 +6799,7 @@ function renderExecSummary() {
     var c = { model: model, g1: g1, ca: ca, conc: conc, profile: execGroup1Profile() };
     put("report-concentration", exBlockConcentration(c).replace(' id="exec-concentration"', ""));
     put("report-calendar", reportCalendarHtml(model));
+    put("report-mbs", reportMbsHtml(model));
     put("report-g1list", exBlockG1List(c));
     put("report-rto", exBlockRto(c));
     put("report-risks", exBlockRisks());
@@ -7477,11 +7899,12 @@ function buildRecoveryControls() {
     return '<option value="' + b + '"' + (state.recovery.licenseTier === b ? " selected" : "") + ">" + b + "</option>";
   }).join("");
   var noRate = !(parseFloat(state.recovery.costPerHour) > 0);
-  var html = '<div class="controls-panel" id="recovery-inputs-panel"><h4>Recovery modeling inputs</h4>';
-  html += '<div class="control-row"><label for="recovery-window-input">Recent-data window (days)</label><input type="number" id="recovery-window-input" min="0" max="7" step="0.5" value="' + state.recovery.windowDays + '" onchange="onRecoveryInputChange(\'windowDays\',this.value)" style="width:80px;"></div>';
-  html += '<div class="pill-note" style="margin-top:-.4rem;">ABR can recover up to the last 7 days of recent activity - drag this down to model a shorter window (linearly scales the real 7-day activity signal; not a separately measured figure).</div>';
-  html += '<div class="control-row"><label for="downtime-cost-input">Downtime cost ($/hour)</label><input type="number" id="downtime-cost-input" min="0" step="100" value="' + state.recovery.costPerHour + '" onchange="onRecoveryInputChange(\'costPerHour\',this.value)" style="width:120px;"></div>';
-  html += '<div class="pill-note cost-note" style="margin-top:-.4rem;">' + (noRate ? "Enter your estimated downtime cost per hour to see potential cost avoidance. Hours saved are shown either way." : "Used only to turn hours saved into potential cost avoided.") + "</div>";
+  var scopePanel = (typeof scopeControlsHtml === "function") ? '<div class="controls-panel" id="scope-panel"><h4>Scope</h4>' + scopeControlsHtml() + '</div>' : '';
+  var html = scopePanel + '<div class="controls-panel" id="recovery-inputs-panel"><h4>Recovery modeling inputs</h4>';
+  html += '<div class="control-row"><label for="recovery-window-input">Recent-data window (days)</label><input type="number" id="recovery-window-input" min="1" max="' + maxWindowDays() + '" step="1" value="' + state.recovery.windowDays + '" onchange="onRecoveryInputChange(\'windowDays\',this.value)" style="width:80px;"></div>';
+  html += '<div class="pill-note" style="margin-top:-.4rem;">ABR can recover anywhere from 1 to ' + maxWindowDays() + ' days of recent activity (default 7). Up to 7 days scales the real 7-day activity signal; 8 to 30 days interpolates between the 7-day and 30-day usage reports using a daily-average change rate. It is an estimate, not a measured change log. A longer window means more data for ABR to restore first, so fewer objects fit in Group 1 and the rest move to the next group.</div>';
+  html += '<div class="control-row"><label for="downtime-cost-input">Downtime cost (' + currencyCode() + '/hour)</label><input type="number" id="downtime-cost-input" min="0" step="100" value="' + state.recovery.costPerHour + '" onchange="onRecoveryInputChange(\'costPerHour\',this.value)" style="width:120px;"></div>';
+  html += '<div class="pill-note cost-note" style="margin-top:-.4rem;">' + (noRate ? "Enter your estimated downtime cost per hour, in the currency selected in the header (no conversion is applied), to see potential cost avoidance. Hours saved are shown either way." : "Used only to turn hours saved into potential cost avoided.") + "</div>";
   // Number of criticality groups (Full report only). The low-activity group is always one more than this.
   if (canEditTiers()) {
     html += '<div class="control-row"><label for="group-count-input">Criticality groups</label><input type="number" id="group-count-input" min="' + MIN_GROUPS + '" max="' + MAX_GROUPS + '" step="1" value="' + groupN() + '" onchange="setGroupCount(this.value)" style="width:80px;"> <span class="rt-current">+ Group ' + (groupN() + 1) + ' (low activity)</span></div>';
@@ -7491,10 +7914,10 @@ function buildRecoveryControls() {
 
   html += '<div class="controls-panel" id="rto-panel"><h4>Recovery Window (RTO) - Mailboxes / OneDrive / SharePoint tiering (Teams unaffected)</h4>';
   html += '<div class="rt-preset-row">';
-  var presets = groupN() === 3 ? ["Standard", "Enterprise", "Enterprise Plus"] : ["Enterprise Plus"];
+  var presets = groupN() === 3 ? RTO_PRESET_ORDER.concat(["Enterprise Plus"]) : ["Enterprise Plus"];
   presets.forEach(function (p) {
     var activeClass = state.recovery.rtoPreset === p ? " active" : "";
-    var hrs = p === "Standard" ? "4h / 24h / 72h" : (p === "Enterprise" ? "24h / 120h / 240h" : "sized to tenant");
+    var hrs = rtoPresetLabel(p).replace(/h \/ /g, "h / ");
     html += '<button type="button" class="rt-preset-btn' + activeClass + '" onclick="applyRtoPreset(\'' + p + '\')">' + p + " (" + hrs + ")</button>";
   });
   html += '<span class="rt-current">Current: <b>' + esc(state.recovery.rtoPreset) + '</b></span>';
@@ -7510,25 +7933,24 @@ function buildRecoveryControls() {
 }
 
 function computeAutoSuggestedPreset() {
-  // Mirrors -RTOPreset Auto's server-side threshold: >= 5 days (7200 min) of estimated full-tenant recovery time suggests
-  // Enterprise (24/120/240h), else Standard (4/24/72h). Recomputed reactively so it stays current as data/targets change.
+  // Mirrors -RTOPreset Auto's server-side bands by full-tenant Mass time (v2.0.1): up to 3 days Compact, 3 to 10 days Standard,
+  // 10 to 45 days Enterprise, over 45 days Large. Recomputed reactively so it stays current as data/targets change.
   var model = computeRecoveryModel();
-  return model.fullRestoreMin >= 7200 ? "Enterprise" : "Standard";
+  return autoPresetForMin(model.fullRestoreMin);
 }
 
 function buildAutoSuggestBanner() {
   if (state.recovery.autoBannerDismissed || state.recovery.rtoPreset === "Enterprise Plus" || groupN() !== 3) { return ""; }
   var suggested = computeAutoSuggestedPreset();
   if (suggested === state.recovery.rtoPreset) { return ""; }
-  var hrs = suggested === "Enterprise" ? "24h / 120h / 240h" : "4h / 24h / 72h";
+  var hrs = rtoPresetLabel(suggested);
   return '<div class="rt-auto-banner"><span>Based on this tenant\'s current data scale, <b>Auto</b> would suggest the <b>' + suggested + '</b> preset (' + hrs + ') - you are currently on <b>' + esc(state.recovery.rtoPreset) + '</b>.</span>' +
     '<span><button type="button" onclick="applyRtoPreset(\'' + suggested + '\')">Switch to ' + suggested + '</button> <button type="button" onclick="dismissAutoBanner()">Dismiss</button></span></div>';
 }
 
 function applyRtoPreset(preset) {
   if (!canEditTiers()) { return; }
-  if (preset === "Standard" && groupN() === 3) { state.recovery.groupHours = [4, 24, 72]; }
-  else if (preset === "Enterprise" && groupN() === 3) { state.recovery.groupHours = [24, 120, 240]; }
+  if (RTO_PRESETS[preset] && groupN() === 3) { state.recovery.groupHours = RTO_PRESETS[preset].slice(); }
   else if (preset === "Enterprise Plus") { state.recovery.groupHours = enterprisePlusHours(groupN()); }
   state.recovery.rtoPreset = preset;
   state.recovery.autoBannerDismissed = false;
@@ -7631,6 +8053,422 @@ function buildWholeTenantCompare(model) {
 
 '@
 
+$script:ReportJsImpact = @'
+// ===================================================================================
+// v2.0.1 Business Impact: the "What is at stake" strip on the Executive Summary and the Business Impact tab.
+//
+// The report surfaces WHAT is busiest (Group 1 profile, top 10 most active objects per workload) and asks
+// the questions; it never infers what an outage would mean. That conversation belongs to the Rubrik AE/SE
+// and the customer.
+//
+// Modes: full (rows), preview (Group 1 rows only, so "top 10" is the top 10 within Group 1), summary (no rows:
+// Group 1 snapshot only, the Business Impact tab explains that object-level lists are in the interactive report).
+// "Mask names" hides person identifiers (mailbox / OneDrive owners) in these two views only; it is for sharing.
+// ASCII only. Colors via CSS variables only. Section titles are questions on purpose.
+// ===================================================================================
+
+var IMPACT_TOP_N = 10;
+var IMPACT_STRIP_N = 3;
+var impactState = { mask: false };
+
+var IMPACT_WL = [
+  { key: "mailboxes", label: "Mailboxes", person: true,
+    q: "If these 10 mailboxes went dark, whose work stops?",
+    cols: ["Mailbox", "Title", "Department", "Recent activity", "Items", "Storage", "Last activity", "Group"] },
+  { key: "onedrive", label: "OneDrive", person: true,
+    q: "What would these 10 people lose access to mid-project?",
+    cols: ["OneDrive owner", "Title", "Department", "Recent activity", "Files", "Storage", "Last activity", "Group"] },
+  { key: "sharepoint", label: "SharePoint", person: false,
+    q: "Which teams and processes run through these 10 sites?",
+    cols: ["Site", "Template", "Owner", "Recent activity", "Files", "Storage", "Last activity", "Group"] },
+  { key: "teams", label: "Teams", person: false,
+    q: "What conversations and decisions live in these 10 teams?",
+    cols: ["Team", "Active users", "Channel messages", "Meetings", "Recent activity", "Last activity", "Group"] }
+];
+
+var IMPACT_PROMPTS = [
+  "Which of these could your business run without for a day? For a week?",
+  "Which departments stop first, and which customers, commitments or revenue feel it?",
+  "Who is missing from these lists that you would expect to see?",
+  "What does an hour of downtime for the people, sites and teams above cost you?"
+];
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+function impactMaskName(s) {
+  var t = String(s == null ? "" : s).trim();
+  if (!t) { return ""; }
+  if (t.indexOf("@") > 0) { t = t.split("@")[0]; }
+  var parts = t.split(/[\s._-]+/).filter(function (p) { return p.length > 0; });
+  return parts.map(function (p) { return p.charAt(0).toUpperCase() + "."; }).join(" ") || "***";
+}
+function impactName(wd, r) {
+  var n = r.ObjectName || r.Identifier || "";
+  return esc((wd.person && impactState.mask) ? impactMaskName(n) : n);
+}
+function impactId(wd, r) {
+  if (!wd.person) { return ""; }
+  if (impactState.mask) { return ""; }
+  return esc(r.Identifier || "");
+}
+
+// Heuristic only: names that look like automation or shared infrastructure. Flagged, never removed.
+var IMPACT_AUTO_RE = /(no[-_. ]?reply|do[-_. ]?not[-_. ]?reply|scanner|printer|copier|alerts?\b|notification|svc[-_.]|service[-_. ]account|\bbot\b|automation|workflow|monitor|backup|migration|noreply)/i;
+function impactLikelyAutomated(wd, r) {
+  var s = (r.ObjectName || "") + " " + (r.Identifier || "");
+  if (!IMPACT_AUTO_RE.test(s)) { return false; }
+  if (wd.person && (r.JobTitle || r.Department)) { return false; }
+  return true;
+}
+
+function impactActivity(r) { return parseFloat(r.metrics && r.metrics.TotalActivity) || 0; }
+
+// Top N rows by recent activity (ties by score). Returns null when rows are not in the page (Summary).
+function impactTopRows(wlKey, n) {
+  if (IS_SUMMARY) { return null; }
+  var rows = (DATA.workloads[wlKey] || []).slice();
+  rows.sort(function (a, b) {
+    var d = impactActivity(b) - impactActivity(a);
+    if (d !== 0) { return d; }
+    return (b._Score || 0) - (a._Score || 0);
+  });
+  return rows.filter(function (r) { return impactActivity(r) > 0; }).slice(0, n);
+}
+
+function impactGroupChip(r) {
+  var tm = TIER_META[r.Tier];
+  if (!tm) { return esc(r.Tier || ""); }
+  return '<span class="imp-gchip" style="background:' + tm.bg + ';color:' + tm.fg + ';">' + esc(tm.short) + '</span>';
+}
+
+function impactMaskToggleHtml() {
+  return '<label class="imp-mask" title="Hide people names and addresses in this view so it is safe to share"><input type="checkbox" id="imp-mask-chk"' + (impactState.mask ? " checked" : "") +
+    ' onchange="onImpactMask(this.checked)"> Mask names</label>';
+}
+function onImpactMask(on) {
+  impactState.mask = !!on;
+  if (typeof renderExecLean === "function") { renderExecLean(); }
+  renderBusinessImpactTab();
+}
+
+function impactConcealedNote() {
+  var m = (DATA && DATA.meta) || {};
+  if (!m.concealedNames) { return ""; }
+  return '<div class="imp-note warn">Your tenant hides user, group and site names in Microsoft usage reports, so names below are hashed. Ask a Global Reader to turn off "Display concealed user, group, and site names in all reports" (Microsoft 365 admin center, Settings, Org settings, Services, Reports) for the run, or supply a users file, to see real names.</div>';
+}
+
+// ---------------------------------------------------------------------------
+// Executive Summary strip: Group 1 snapshot + top 3 per workload
+// ---------------------------------------------------------------------------
+function impactSnapshotHtml(c) {
+  var p = c.profile, conc = c.conc;
+  var nSites = (execWlTier("sharepoint", "Critical Group 1") || { objectCount: 0 }).objectCount + (execWlTier("teams", "Critical Group 1") || { objectCount: 0 }).objectCount;
+  var body;
+  if (!p.available) { body = '<div class="ex2-note">Group 1 profile data is not available in this build.</div>'; }
+  else {
+    function chips(list, key) {
+      return list.slice(0, 8).map(function (d) { return '<span class="imp-chip">' + esc(d[key]) + ' <b>' + fmtNum(d.count) + '</b></span>'; }).join("");
+    }
+    var depts = chips(p.departments, "name") || '<span class="ex2-note">No department data in this tenant</span>';
+    var titles = chips(p.titles, "keyword") || '<span class="ex2-note">No title-keyword matches</span>';
+    body = '<div class="imp-big">' + (conc ? Math.round(conc.objPct) + '%' : fmtNum(p.people)) + '</div>' +
+      '<div class="imp-cap">' + (conc ? (((typeof scopeActive === "function") && scopeActive() && SCOPE.view === "scoped") ? 'of the scoped users and OneDrives are in Group 1' : 'of your entire tenant is in Group 1') : 'people are in Group 1') +
+      ' <span class="imp-count">(' + fmtNum(p.people) + ' people' + (nSites > 0 ? ', ' + fmtNum(nSites) + ' sites and Teams' : '') + ')</span></div>' +
+      '<div class="imp-sub">Departments</div><div class="imp-chips">' + depts + '</div>' +
+      '<div class="imp-sub">Titles</div><div class="imp-chips">' + titles + '</div>';
+  }
+  return '<div class="imp-card imp-snap" id="exec-g1snap" ' + navAttr("report:report-g1list") + '>' +
+    '<div class="imp-q">Who is in Group 1, and what does your business lose without them?</div>' + body +
+    '<div class="imp-links"><span class="linkout">Full Group 1 list &rarr;</span></div></div>';
+}
+
+function impactStripTopHtml() {
+  if (IS_SUMMARY) {
+    return '<div class="imp-card imp-top"><div class="imp-q">Which people, sites and teams does your business lean on most?</div>' +
+      '<div class="ex2-note">The object-level top 10 lists are in the interactive report. This Summary carries aggregates only.</div></div>';
+  }
+  var blocks = IMPACT_WL.map(function (wd) {
+    var rows = impactTopRows(wd.key, IMPACT_STRIP_N) || [];
+    var items = rows.map(function (r) {
+      var sub;
+      if (wd.key === "mailboxes" || wd.key === "onedrive") { sub = [r.JobTitle, r.Department].filter(function (x) { return !!x; }).map(esc).join(", "); }
+      else if (wd.key === "sharepoint") { sub = esc(r.RootWebTemplate || ""); }
+      else { sub = fmtNum((r.metrics && r.metrics.ActiveUsersCount) || 0) + " users"; }
+      return '<li><span class="imp-li-name">' + impactName(wd, r) + (impactLikelyAutomated(wd, r) ? ' <span class="imp-auto" title="Name looks like automation or shared infrastructure">likely automated</span>' : '') + '</span>' +
+        (sub ? '<span class="imp-li-sub">' + sub + '</span>' : '') + '</li>';
+    }).join("") || '<li class="imp-li-none">No recent activity found</li>';
+    return '<div class="imp-mini" ' + navAttr("impact:imp-" + wd.key) + '><div class="imp-mini-h">' + esc(wd.label) + '</div><ol>' + items + '</ol></div>';
+  }).join("");
+  var pv = IS_PREVIEW ? '<div class="ex2-note">Preview: ranked within Group 1.</div>' : "";
+  return '<div class="imp-card imp-top"><div class="imp-top-head"><div class="imp-q">If these went down, what would stop?</div>' + impactMaskToggleHtml() + '</div>' +
+    '<div class="imp-minis">' + blocks + '</div>' + pv +
+    '<div class="imp-links"><span class="linkout" ' + navAttr("impact") + '>See the top 10 for each workload &rarr;</span></div></div>';
+}
+
+function xsAtStake(c) {
+  return '<section class="imp-strip" id="exec-stake">' + impactSnapshotHtml(c) + impactStripTopHtml() + '</section>';
+}
+
+// RTO / flagged-object status as two small chips (they used to be full-size pills under the ladder).
+function xsChips(c) {
+  var model = c.model;
+  var defs = critKeys().map(function (key, i) { return [key, groupHoursOf(i + 1)]; });
+  var ms = defs.map(function (d) { return reportMsOf(model, d[0]); }).filter(function (m) { return !!m; });
+  var met = ms.filter(function (m) { return !m.exceedsTarget; }).length;
+  var all = ms.length > 0 && met === ms.length;
+  var rtoTxt = IS_PREVIEW ? (all ? "Group 1 within target" : "Group 1 over target") : (all ? "All " + ms.length + " within target" : met + " of " + ms.length + " within target");
+  var out = '<span class="xs-chip' + (all ? "" : " warn") + '" ' + navAttr("report:exec-rto") + '>Recovery Window (RTO): <b>' + rtoTxt + '</b></span>';
+  var ins = (typeof getInsightsSummary === "function") ? getInsightsSummary() : null;
+  if (IS_SUMMARY) { out += '<span class="xs-chip" ' + navAttr("insights") + '>Recovery Insights: <b>in the interactive report</b></span>'; }
+  else {
+    var n = ins ? (ins.total || 0) : 0;
+    out += '<span class="xs-chip' + (n > 0 ? " warn" : "") + '" ' + navAttr("report:exec-risks") + '>Flagged objects: <b>' + (n > 0 ? fmtNum(n) : "none") + '</b></span>';
+  }
+  return '<div class="xs-chips" id="exec-pills">' + out + '</div>';
+}
+
+// ---------------------------------------------------------------------------
+// Business Impact tab
+// ---------------------------------------------------------------------------
+function impactTableHtml(wd, rows) {
+  if (!rows.length) { return '<div class="ex2-note">No objects with recent activity were found for this workload.</div>'; }
+  var head = '<thead><tr><th>#</th>' + wd.cols.map(function (c) { return '<th>' + c + '</th>'; }).join("") + '</tr></thead>';
+  var body = rows.map(function (r, i) {
+    var m = r.metrics || {};
+    var nameCell = '<td><b>' + impactName(wd, r) + '</b>' + (impactLikelyAutomated(wd, r) ? ' <span class="imp-auto" title="Name looks like automation or shared infrastructure">likely automated</span>' : '') +
+      (impactId(wd, r) ? '<div class="imp-id">' + impactId(wd, r) + '</div>' : '') + '</td>';
+    var act = '<td data-sort="' + Math.round(impactActivity(r)) + '">' + fmtNum(impactActivity(r)) + '</td>';
+    var last = '<td>' + esc(r.LastActivityDate || "") + '</td>';
+    var stor = '<td data-sort="' + Math.round(rowStorageBytes(wd.key, r)) + '">' + fmtStorage(rowStorageBytes(wd.key, r)) + '</td>';
+    var cells;
+    if (wd.key === "mailboxes") {
+      cells = nameCell + '<td>' + esc(r.JobTitle || "") + '</td><td>' + esc(r.Department || "") + '</td>' + act + '<td data-sort="' + (m.ItemCount || 0) + '">' + fmtNum(m.ItemCount) + '</td>' + stor + last;
+    } else if (wd.key === "onedrive") {
+      cells = nameCell + '<td>' + esc(r.JobTitle || "") + '</td><td>' + esc(r.Department || "") + '</td>' + act + '<td data-sort="' + (m.FileCount || 0) + '">' + fmtNum(m.FileCount) + '</td>' + stor + last;
+    } else if (wd.key === "sharepoint") {
+      cells = nameCell + '<td>' + esc(r.RootWebTemplate || "") + '</td><td>' + esc(impactState.mask ? impactMaskName(r.Identifier) : (r.Identifier || "")) + '</td>' + act + '<td data-sort="' + (m.FileCount || 0) + '">' + fmtNum(m.FileCount) + '</td>' + stor + last;
+    } else {
+      cells = nameCell + '<td data-sort="' + (m.ActiveUsersCount || 0) + '">' + fmtNum(m.ActiveUsersCount) + '</td><td data-sort="' + (m.ChannelMsgs || 0) + '">' + fmtNum(m.ChannelMsgs) + '</td><td data-sort="' + (m.Meetings || 0) + '">' + fmtNum(m.Meetings) + '</td>' + act + last;
+    }
+    return '<tr><td data-sort="' + (i + 1) + '">' + (i + 1) + '</td>' + cells + '<td>' + impactGroupChip(r) + '</td></tr>';
+  }).join("");
+  return '<div class="table-wrap"><table class="ex2-table imp-table">' + head + '<tbody>' + body + '</tbody></table></div>';
+}
+
+function renderBusinessImpactTab() {
+  var el = document.getElementById("impact-root");
+  if (!el) { return; }
+  if (IS_SUMMARY) {
+    el.innerHTML = '<div class="ex2-note">The Business Impact lists are built from object-level data, which this Summary does not carry. Open the interactive report to see the top 10 for each workload.</div>';
+    return;
+  }
+  var days = periodDays();
+  var intro = '<p class="report-intro">These are the people, sites and teams your business leans on most. The data shows what is busiest; <b>you</b> decide what it would mean if each one stopped. Ranked by recent activity over the last <b>' + days + ' days</b>' +
+    (IS_PREVIEW ? ', within Critical Group 1' : '') + '. Objects whose names look like automation or shared infrastructure are marked, not removed.</p>';
+  var toolbar = '<div class="imp-toolbar">' + impactMaskToggleHtml() + '<span class="ex2-note">Mask names hides people names and addresses here and on the Executive Summary, so it is safe to forward.</span></div>';
+  var sections = IMPACT_WL.map(function (wd) {
+    var rows = impactTopRows(wd.key, IMPACT_TOP_N) || [];
+    return '<section class="imp-section" id="imp-' + wd.key + '"><h3 class="imp-sec-q">' + wd.q + '</h3><div class="imp-sec-sub">' + esc(wd.label) + ' &middot; top ' + IMPACT_TOP_N + ' by recent activity</div>' +
+      impactTableHtml(wd, rows) + '</section>';
+  }).join("");
+  var prompts = '<section class="imp-section imp-prompts" id="imp-prompts"><h3 class="imp-sec-q">Questions to work through together</h3><ol>' +
+    IMPACT_PROMPTS.map(function (q) { return '<li>' + q + '</li>'; }).join("") + '</ol>' +
+    '<div class="imp-links"><span class="linkout" ' + navAttr("report:report-g1list") + '>Who is in Group 1 &rarr;</span> <span class="linkout" ' + navAttr("exec:exec-ladder") + '>Back to the recovery ladder &rarr;</span></div></section>';
+  el.innerHTML = intro + toolbar + impactConcealedNote() + sections + prompts;
+}
+
+// ---------------------------------------------------------------------------
+// v2.0.1 Exec controls under the recovery ladder: Microsoft 365 Backup (MBS) comparison (scope toggles are added here too).
+// ---------------------------------------------------------------------------
+registerInfo("mbs", "How the MBS comparison is calculated",
+  "<p><b>What it is.</b> An optional reference: how long Microsoft 365 Backup (MBS) would take to restore everything, with the three workloads restoring at the same time. The Recovery Ladder shows one point, the slowest workload.</p>" +
+  "<p><b>OneDrive and SharePoint</b> are data-volume bound. Microsoft cites roughly 1 to 3 TB per hour for bulk restores, measured with about 1,000 parallel restores of average-size objects; you can edit the rate (default 2 TB per hour). Small tenants, or tenants dominated by a few very large sites, can be slower.</p>" +
+  "<p><b>Exchange</b> is item-bound, not data-volume bound: Microsoft cites about 100 to 500 items per mailbox per minute (this model uses 200). The time is the larger of the biggest mailbox restoring on its own and all items across up to 1,000 mailboxes restoring at once. The number of mailboxes MBS restores in parallel is not published, so treat Exchange as an estimate.</p>" +
+  "<p><b>How to read it.</b> Rubrik Mass Recovery and MBS are both full restores, so they are comparable; MBS can be faster at that, especially for OneDrive and SharePoint. ABR changes the question: it brings your most critical users and sites back first, in hours.</p>" +
+  "<p>The Methodology tab has the full explanation.</p>");
+
+function onMbsToggle(on) { mbsState.on = !!on; if (typeof renderExecLean === "function") { renderExecLean(); } if (typeof renderExecSummary === "function") { renderExecSummary(); } }
+function onMbsRate(v) {
+  var n = parseFloat(v);
+  mbsState.tbPerHr = (isFinite(n) && n > 0) ? n : MBS_DEFAULT_TB_PER_HR;
+  onMbsToggle(mbsState.on);
+}
+
+function mbsCalloutHtml(model) {
+  if (!mbsState.on) { return ""; }
+  var c = computeMbsComparison(model);
+  if (!(c.totalBytes > 0)) { return '<div class="mbs-callout">No protected storage was found, so there is nothing to compare.</div>'; }
+  var r1 = c.rows[0];
+  var line1 = 'Microsoft 365 Backup (MBS) at <b>' + c.rate + ' TB/hr</b> restores your whole tenant in about <b>' + fmtMin(c.mbsTotalMin) + '</b> (' + fmtMin(c.mbsFastMin) + ' to ' + fmtMin(c.mbsSlowMin) + ' at Microsoft\'s cited 3 to 1 TB/hr). Rubrik Mass Recovery takes <b>' + fmtMin(c.rubrikMassMin) + '</b>.';
+  var line2;
+  if (!r1 || r1.locked) { line2 = ''; }
+  else if (r1.savedMin > 0) {
+    line2 = 'ABR has Group 1 back in <b>' + fmtMin(r1.abrMin) + '</b>, <b>' + fmtSaved(r1.savedMin) + '</b> sooner than an MBS full restore' + (c.hasRate ? ' (<b>' + fmtMoney(r1.cost) + '</b> downtime cost avoided)' : '') + '.';
+  } else {
+    line2 = 'On this tenant an MBS full restore finishes about as soon as Group 1 is back with ABR, so there is no downtime avoided against it. See the Methodology tab.';
+  }
+  return '<div class="mbs-callout"><div>' + line1 + '</div>' + (line2 ? '<div class="mbs-line2">' + line2 + '</div>' : '') + '</div>';
+}
+
+// Tiny MBS control that lives in the ladder header (checkbox, info button, rate once on).
+function mbsMiniHtml() {
+  return '<span class="mbs-mini"><label><input type="checkbox" id="mbs-chk"' + (mbsState.on ? " checked" : "") + ' onchange="onMbsToggle(this.checked)"> Compare with MBS</label> ' + infoBtn("mbs", "How the MBS comparison is calculated") +
+    (mbsState.on ? ' <label>at <input type="number" min="0.1" step="0.5" id="mbs-rate" value="' + mbsRate() + '" onchange="onMbsRate(this.value)" aria-label="MBS restore rate in terabytes per hour"> TB/hr</label>' : '') + '</span>';
+}
+
+// Scope controls only exist on a scoped run (-EntraIdGroup); an unscoped report shows no controls block at all.
+function xsControls(c) {
+  var sc = (typeof scopeControlsHtml === "function") ? scopeControlsHtml() : "";
+  return sc ? '<div class="xs-controls" id="exec-controls">' + sc + '</div>' : "";
+}
+
+// Report tab section: per-workload MBS vs Rubrik Mass vs ABR (only when the comparison is switched on).
+function reportMbsHtml(model) {
+  if (!mbsState.on) { return ""; }
+  var c = computeMbsComparison(model);
+  var rows = c.workloads.filter(function (w) { return w.bytes > 0; }).map(function (w) {
+    return '<tr><td>' + esc(w.label) + '</td><td data-sort="' + Math.round(w.bytes) + '">' + fmtStorage(w.bytes) + '</td><td data-sort="' + Math.round(w.mbsMin) + '">' + fmtMin(w.mbsMin) + '</td><td data-sort="' + Math.round(w.rubrikMassMin) + '">' + fmtMin(w.rubrikMassMin) + '</td></tr>';
+  }).join("");
+  rows += '<tr><td><b>Whole tenant</b> (workloads restore together: slowest)</td><td data-sort="' + Math.round(c.totalBytes) + '"><b>' + fmtStorage(c.totalBytes) + '</b></td><td data-sort="' + Math.round(c.mbsTotalMin) + '"><b>' + fmtMin(c.mbsTotalMin) + '</b></td><td data-sort="' + Math.round(c.rubrikMassMin) + '"><b>' + fmtMin(c.rubrikMassMin) + '</b></td></tr>';
+  var abrRows = c.rows.map(function (r) {
+    if (r.locked) { return '<tr><td>' + esc(r.label) + '</td><td colspan="3">' + pvLocked("&bull;&bull;&bull;") + '</td></tr>'; }
+    return '<tr><td>' + esc(r.label) + ' online with ABR</td><td data-sort="' + Math.round(r.abrMin) + '">' + fmtMin(r.abrMin) + '</td><td data-sort="' + Math.round(r.savedMin) + '">' + fmtSaved(r.savedMin) + '</td><td>' + (c.hasRate ? fmtMoney(r.cost) : "&mdash;") + '</td></tr>';
+  }).join("");
+  return '<h2>How does this compare with Microsoft 365 Backup (MBS)? ' + infoBtn("mbs", "How the MBS comparison is calculated") + '</h2>' +
+    '<p class="report-intro">MBS modeled as restoring all three workloads at the same time, so the tenant is back when the slowest one finishes. OneDrive and SharePoint run at <b>' + c.rate + ' TB/hr</b> (set under the Recovery Ladder on the Executive Summary); Exchange is item-bound at about ' + MBS_EX_ITEMS_PER_MBX_MIN + ' items per mailbox per minute with up to ' + fmtNum(MBS_EX_PARALLEL) + ' mailboxes restoring at once (an assumption). It is a reference line, not a Rubrik calculation.</p>' +
+    '<div class="table-wrap"><table class="ex2-table"><thead><tr><th>Workload</th><th>' + storageHeader("Protected storage") + '</th><th>MBS full restore</th><th>Rubrik Mass Recovery</th></tr></thead><tbody>' + rows + '</tbody></table></div>' +
+    '<div class="table-wrap" style="margin-top:1rem;"><table class="ex2-table"><thead><tr><th>Milestone</th><th>Rubrik ABR</th><th>Downtime avoided vs MBS</th><th>Cost avoided</th></tr></thead><tbody>' + abrRows + '</tbody></table></div>';
+}
+
+'@
+
+$script:ReportJsScope = @'
+// ===================================================================================
+// v2.0.1 Scope: -EntraIdGroup "A,B" limits Exchange and OneDrive to the members of those Entra ID groups. SharePoint and Teams
+// cannot be split by user, so they are always whole-tenant. Two independent controls (any run):
+//   View       scoped to the named groups  vs  entire tenant        (only when the run was scoped)
+//   Workloads  include SharePoint and Teams in recovery figures      (default off on scoped runs, on otherwise)
+//
+// Data contract (set by PowerShell):
+//   DATA.meta.scope = { active, groups:[{name,id,members}], inScopeUsers, scopeOnly, includeSpTeamsDefault }
+//   DATA.workloads.mailboxes / onedrive  = ALL rows, each flagged InScope (true/false) by PowerShell; -ScopeOnly drops out-of-scope rows
+// This file rebuilds DATA.workloads from those flags whenever a control changes; every other renderer keeps reading
+// DATA.workloads, so nothing downstream needs to know about scope. Everything re-tiers live from the chosen population.
+// Preview and Summary builds are fixed to the default view (controls locked). ASCII only. Colors via CSS variables only.
+// ===================================================================================
+
+var SCOPE = { all: null, view: "tenant", includeSpTeams: true, locked: true, ready: false };
+var SCOPE_PERSON_WL = { mailboxes: true, onedrive: true };
+
+function scopeMeta() { return (DATA.meta && DATA.meta.scope && DATA.meta.scope.active) ? DATA.meta.scope : null; }
+function scopeActive() { return !!scopeMeta(); }
+
+function scopeInit() {
+  var ms = scopeMeta();
+  SCOPE.all = {};
+  Object.keys(DATA.workloads).forEach(function (wl) {
+    var base = DATA.workloads[wl] || [];
+    // Every row is embedded; PowerShell flags Exchange/OneDrive rows InScope. Rows without the flag are in scope.
+    base.forEach(function (r) { r._inScope = !(ms && SCOPE_PERSON_WL[wl]) || r.InScope !== false; });
+    SCOPE.all[wl] = base;
+  });
+  SCOPE.view = ms ? "scoped" : "tenant";
+  SCOPE.includeSpTeams = ms ? !!ms.includeSpTeamsDefault : true;
+  // Preview and Summary are built for one view; a -ScopeOnly run has no out-of-scope rows to show.
+  SCOPE.locked = !!(IS_PREVIEW || IS_SUMMARY || (ms && ms.scopeOnly));
+  SCOPE.ready = true;
+}
+
+// Rows for one workload under a given view / workload choice (view: "scoped" | "tenant"; spTeams: bool).
+function scopeRowsFor(wl, view, spTeams) {
+  if (!SCOPE.ready || !SCOPE.all) { return DATA.workloads[wl] || []; }
+  var rows = SCOPE.all[wl] || [];
+  if (SCOPE_PERSON_WL[wl]) { return view === "tenant" ? rows : rows.filter(function (r) { return r._inScope; }); }
+  if (wl === "sharepoint" || wl === "teams") { return spTeams ? rows : []; }
+  return rows;
+}
+// Sizing is always whole-tenant for SharePoint and Teams (they cannot be split), whatever the recovery toggle says.
+function scopeRowsForSizing(wl, viewOverride) { return scopeRowsFor(wl, viewOverride || SCOPE.view, true); }
+
+function applyScopeView() {
+  if (!SCOPE.ready || IS_PREVIEW || IS_SUMMARY) { return; } // Preview and Summary ship the default view as-is
+  Object.keys(SCOPE.all).forEach(function (wl) { DATA.workloads[wl] = scopeRowsFor(wl, SCOPE.view, SCOPE.includeSpTeams); });
+}
+function onScopeView(v) {
+  if (SCOPE.locked) { return; }
+  SCOPE.view = (v === "tenant") ? "tenant" : "scoped";
+  applyScopeView(); recomputeAll();
+}
+function onScopeSpTeams(on) {
+  if (IS_PREVIEW || IS_SUMMARY) { return; }
+  SCOPE.includeSpTeams = !!on;
+  applyScopeView(); recomputeAll();
+}
+
+// Returns the whole-tenant object count to use for the SP/OD parallelism tier when scope or the workload toggle has changed what
+// DATA.workloads holds, else null (callers then keep their original calculation, so an unscoped default run is unchanged).
+function scopeScaleOverride() {
+  var ms = scopeMeta();
+  if ((IS_PREVIEW || IS_SUMMARY) && ms && typeof ms.spodScaleCount === "number") { return ms.spodScaleCount; }
+  if (IS_PREVIEW || IS_SUMMARY || !SCOPE.ready || !SCOPE.all) { return null; }
+  if (!ms && SCOPE.includeSpTeams) { return null; }
+  return Math.max((SCOPE.all.sharepoint || []).length, (SCOPE.all.onedrive || []).length);
+}
+// ---------------------------------------------------------------------------
+// Labels (used by the banner, the chip, exports and print pages)
+// ---------------------------------------------------------------------------
+function scopeGroupNames() { var ms = scopeMeta(); return ms ? (ms.groups || []).map(function (g) { return g.name; }) : []; }
+function scopeLabelPlain() {
+  var ms = scopeMeta();
+  var sp = SCOPE.includeSpTeams ? "SharePoint and Teams included (tenant-wide)" : "SharePoint and Teams not included";
+  if (!ms) { return SCOPE.includeSpTeams ? "" : "Scope: " + sp; }
+  var who = SCOPE.view === "scoped" ? ("Exchange and OneDrive limited to " + scopeGroupNames().join(", ") + " (" + fmtNum(ms.inScopeUsers || 0) + " users)") : "Entire tenant (this run was scoped to " + scopeGroupNames().join(", ") + ")";
+  return "Scope: " + who + "; " + sp;
+}
+
+function scopeBannerHtml() {
+  var ms = scopeMeta();
+  var spNote = SCOPE.includeSpTeams
+    ? 'SharePoint and Teams are <b>tenant-wide</b> (they cannot be limited to a group) and are <b>included</b> in the recovery figures.'
+    : 'SharePoint and Teams are tenant-wide and are <b>not included</b> in the recovery figures.';
+  if (!ms) {
+    if (SCOPE.includeSpTeams) { return ""; }
+    return '<div class="pv-banner scope-banner"><b>SharePoint and Teams are not included</b> in the recovery figures (Exchange and OneDrive only). Switch them on under the recovery ladder on the Executive Summary.</div>';
+  }
+  var names = scopeGroupNames().map(esc).join(", ");
+  if (SCOPE.view === "scoped") {
+    return '<div class="pv-banner scope-banner"><b>Scoped view.</b> Exchange and OneDrive are limited to the members of the Entra ID group' + (scopeGroupNames().length > 1 ? 's' : '') + ' <b>' + names + '</b> (' + fmtNum(ms.inScopeUsers || 0) + ' users). ' + spNote +
+      ' Figures here do not describe the whole tenant.' + (SCOPE.locked ? '' : ' Switch to the entire tenant under the recovery ladder on the Executive Summary.') + '</div>';
+  }
+  return '<div class="pv-banner scope-banner"><b>Entire-tenant view.</b> This run was scoped to <b>' + names + '</b>, but you are viewing every user. ' + spNote + ' Switch back under the recovery ladder on the Executive Summary.</div>';
+}
+
+// ---------------------------------------------------------------------------
+// Controls (Executive Summary under the ladder, and the Groups & Recovery Model inputs panel)
+// ---------------------------------------------------------------------------
+registerInfo("scope", "Scope and SharePoint / Teams",
+  "<p><b>Scoped runs.</b> The script was run with <code>-EntraIdGroup</code>, so Exchange and OneDrive can be limited to the members of the named Entra ID group(s). Sizing, criticality groups and recovery times are then calculated for that population only; the groups are ranked within it.</p>" +
+  "<p><b>SharePoint and Teams are always the whole tenant.</b> A site or team cannot be split by user, so these two workloads cannot be limited to a group. They are left out of the recovery figures by default on a scoped run; switch them on to see all four workloads together. Sizing always shows SharePoint and Teams in full.</p>" +
+  "<p><b>Restore threads.</b> The SharePoint/OneDrive parallelism tier is taken from the whole tenant's object count, because the Microsoft Graph request budget is a tenant limit.</p>");
+
+function scopeControlsHtml() {
+  var ms = scopeMeta();
+  if (!ms) { return ""; } // unscoped run: no scope or SharePoint/Teams controls at all
+  var dis = SCOPE.locked ? " disabled" : "";
+  var names = scopeGroupNames().map(esc).join(", ");
+  var spLocked = IS_PREVIEW || IS_SUMMARY;
+  return '<div class="xs-ctl"><span class="xs-ctl-l">View</span>' +
+    '<span class="unit-toggle" role="group" aria-label="Scope view">' +
+    '<button type="button" class="unit-btn' + (SCOPE.view === "scoped" ? " active" : "") + '" onclick="onScopeView(\'scoped\')" aria-pressed="' + (SCOPE.view === "scoped") + '"' + dis + '>Scoped: ' + names + '</button>' +
+    '<button type="button" class="unit-btn' + (SCOPE.view === "tenant" ? " active" : "") + '" onclick="onScopeView(\'tenant\')" aria-pressed="' + (SCOPE.view === "tenant") + '"' + dis + '>Entire tenant</button></span> ' +
+    infoBtn("scope", "About scope") +
+    (SCOPE.locked ? ' <span class="xs-ctl-r">' + (IS_PREVIEW ? 'Preview shows the scoped view only.' : (IS_SUMMARY ? 'This Summary shows the scoped view only.' : 'This run kept only the scoped users, so the entire tenant is not available.')) + '</span>' : '') +
+    '<label class="scope-sp-mini" title="SharePoint and Teams are tenant-wide: they cannot be limited to a group."><input type="checkbox" id="scope-sp-chk"' + (SCOPE.includeSpTeams ? " checked" : "") + (spLocked ? " disabled" : "") + ' onchange="onScopeSpTeams(this.checked)"> Include SharePoint and Teams</label></div>';
+}
+
+'@
+
 $script:ReportJsRenderC = @'
 // ===================================================================================
 // v2.0 RenderC: Methodology & Glossary, Sizing, PDF/print export, Changes-since-last-run.
@@ -7645,14 +8483,19 @@ function buildGlossaryHtml() {
   html += "<dt>Groups &amp; Recovery Model tab</dt><dd>One place for everything that decides who lands in Group 1 and how long recovery takes: the scoring weights and recovery inputs, the Group 1 headline, every group (collapsed - click to expand), and the same data sliced by workload. Change a weight or a recovery target and every score, group, total, and recovery figure in the report recomputes instantly.</dd>";
   html += "<dt>Composite score</dt><dd>Each metric is percentile-ranked (0-1) within its workload's dataset, then combined using the weights shown, so metrics on very different scales (item counts vs. storage size) don't dominate each other.</dd>";
   html += "<dt>Groups (criticality-ranked, budget-constrained)</dt><dd>Mailboxes, OneDrive, and SharePoint are ranked by composite score. Group 1 holds as many top-ranked objects as fit inside its own recovery time target; the rest spill into Group 2 against its remaining budget, then the next group, and so on; the last criticality group takes everything that remains. The number of criticality groups (3 to 12, default 3) is set in Recovery modeling inputs; one more group (the last number) always holds low-activity objects. Teams has no independent recovery-time model and is split evenly (or by -TierSplit when there are 3 groups). Change an Recovery Window (RTO) target and the group boundaries move with it.</dd>";
-  html += "<dt>ABR recovery time (last 7 days first)</dt><dd>Autonomous Business Recovery (ABR) restores each object's most recent data first - up to the last 7 days of changes - estimated from real telemetry already collected (SharePoint's recently used file count, OneDrive's viewed/edited file count, Mailboxes' send+receive volume), applied proportionally to storage. Mass Recovery then continues restoring the remaining, older data. A large object is therefore not automatically slow to bring back: its recently changed working set is usually a small fraction of its total size.</dd>";
+  html += "<dt>ABR recovery time (recent data first)</dt><dd>Autonomous Business Recovery (ABR) restores each object's most recent data first - up to the last 1 to 30 days of changes (default 7) - estimated from real telemetry already collected (SharePoint's recently used file count, OneDrive's viewed/edited file count, Mailboxes' send+receive volume), applied proportionally to storage. Mass Recovery then continues restoring the remaining, older data. A large object is therefore not automatically slow to bring back: its recently changed working set is usually a small fraction of its total size.</dd>";
   html += "<dt>Mass Recovery</dt><dd>An undifferentiated restore with no prioritization: the whole scope restores as one job, and nothing is usable until it finishes. It is the comparison point for ABR.</dd>";
   html += "<dt>ABR vs. Mass Recovery</dt><dd>ABR sequences the criticality groups in order - Group 1 first, then Group 2, and so on - so a milestone is reached once every workload finishes its own Groups 1..N. Prioritizing does not shrink the TOTAL time to recover everything (same throughput, same data); it changes WHEN each group comes back online. That is what hours saved measures.</dd>";
   html += "<dt>Hours saved and cost avoided</dt><dd>Hours saved = the time a whole-tenant Mass Recovery takes to finish minus the time until a group is back online with ABR (never below zero). Cost avoided = hours saved x the downtime cost per hour you enter (default 0, so only hours are shown until you enter a rate). Group 1 is the headline; Groups 1-2 and 1-3 are smaller figures because the gap closes as more data returns.</dd>";
   html += "<dt>Why recovery speed is limited</dt><dd>Restores run through Microsoft's APIs, so speed is set by how many items can be restored per minute - not by bandwidth or storage size. SharePoint and OneDrive are item-throughput bound (larger files cost proportionally more through the size factor). Exchange is bound by whichever is slower, items or data volume. That is why the ORDER of recovery matters: the same throughput, spent on the most important objects first.</dd>";
   html += "<dt>Exceeds target</dt><dd>What can still happen is a group's own ABR cumulative time running over its own stated Recovery Window (RTO) target. It is flagged in place with the exact shortfall rather than moving objects into a separate bucket.</dd>";
-  html += "<dt>Recovery Window (RTO) targets and presets</dt><dd>Group targets (hours, cumulative) are the recovery time budgets that drive the group boundaries and the compliance check. Standard = 4h / 24h / 72h. Enterprise = 24h / 120h / 240h. Enterprise Plus is used above 3 groups: Group 1 at 24 hr and the last group at this tenant's whole-tenant ABR time (never under 240 hr), with the groups in between spaced geometrically and rounded to 12 hr. Every target stays editable. Auto suggests Standard or Enterprise from this tenant's estimated full recovery time (5 days or more picks Enterprise) and tells you which it picked and why.</dd>";
+  html += "<dt>Recovery Window (RTO) targets and presets</dt><dd>Group targets (hours, cumulative) are the recovery time budgets that drive the group boundaries and the compliance check. Compact = 1h / 2h / 4h (small tenants). Standard = 4h / 24h / 72h. Enterprise = 24h / 120h / 240h. Large = 72h / 240h / 480h (very large tenants). Enterprise Plus is used above 3 groups: Group 1 at 24 hr and the last group at this tenant's whole-tenant ABR time (never under 240 hr), with the groups in between spaced geometrically and rounded to 12 hr. Every target stays editable. Auto picks a preset from this tenant's estimated full (Mass Recovery) time: up to 3 days Compact, 3 to 10 days Standard, 10 to 45 days Enterprise, over 45 days Large. If a preset's Group 1 budget would swallow a whole workload (leaving its Groups 2 and 3 empty), Auto steps down to the next smaller preset. It tells you which it picked and why. Group 1 under about an hour holds only a small number of objects because ABR schedules restore jobs at a fixed rate per object.</dd>";
   html += "<dt>" + esc(lowName()) + " (low activity)</dt><dd>" + esc(g4) + " " + lowName() + " is carved out before scoring, gets no ABR timing, and is recovered by Mass Recovery alongside the rest of the tenant. It is still protected; it is just not on the critical path to getting the business running again.</dd>";
+  html += "<dt>Recovery window (1 to 30 days)</dt><dd>The window sets how much recent data ABR restores first. Up to 7 days, the 7-day activity report is scaled in proportion (3 days = 3/7). From 8 to 30 days, the figure is interpolated in a straight line between the 7-day and the 30-day reports (activity is assumed to be spread evenly across the period; real change rates are bursty, so this is an estimate). A longer window counts more data as recent, so Group 1 holds fewer objects for the same time budget. Runs without the 30-day reports are limited to 7 days.</dd>";
+  html += "<dt>Scope (Entra ID group)</dt><dd>When the script is run with -EntraIdGroup, Exchange and OneDrive can be limited to the members of the named group(s) and every figure then describes that population only; the groups are ranked within it. SharePoint and Teams cannot be split by user, so they are always tenant-wide and are left out of the recovery figures on a scoped run unless you switch them on. The SharePoint and OneDrive restore-thread tier always follows the whole tenant's object count. The banner on every tab, the PDFs and the CSV state which view is shown.</dd>";
+  html += "<dt>Microsoft 365 Backup (MBS) comparison</dt><dd>Optional. Shows how long Microsoft 365 Backup would take to restore everything, with the workloads restoring at the same time, so the tenant is back when the slowest finishes (the one point on the Recovery Ladder). OneDrive and SharePoint use an editable data rate (default 2 TB per hour; Microsoft cites roughly 1 to 3 TB per hour at scale, measured with many parallel restores). Exchange is item-bound: about 200 items per mailbox per minute (Microsoft cites 100 to 500), taking the larger of the biggest single mailbox and all items across up to 1,000 mailboxes restoring at once; the parallel count is an assumption because Microsoft does not publish it. The headline stays Rubrik Mass Recovery. The callout compares the time to critical data with ABR against the slowest MBS workload and shows the downtime avoided, never below zero. Estimates only.</dd>";
+  html += "<dt>Currency</dt><dd>The currency code you pick is a label for the downtime cost figures. No exchange rates are applied, so enter the cost per hour in that currency.</dd>";
+  html += "<dt>Business Impact tab</dt><dd>For each workload, the ten objects with the most activity over the usage window (ties broken by criticality score), with the people-focused details already collected (title, department, manager, groups). The report does not infer what an object means to the business; the questions on the tab are for the customer. Names that look like automation or shared infrastructure are marked, not removed. Use Mask names before sharing.</dd>";
   html += "<dt>Recovery Insights</dt><dd>Some objects stand out from the rest of the tenant: far larger, far more items, or unusually busy. They are found by comparing each object with the tenant's own typical objects (no fixed size thresholds). <b>Peer outliers</b> are more than 5x the 99th percentile of their workload and at least 0.1% of its total; <b>concentration</b> objects hold 2% or more of a workload's storage or items. Both kinds are left out of the headline recovery estimates by default (ABR and Mass Recovery alike, so the comparison stays like-for-like) and called out; toggle them back in to see the impact. <b>Long-pole</b> objects are ones whose own restore time (hot data for ABR, full data for Mass Recovery) is longer than the estimate for the group they sit in; they are shown as insight only. SharePoint and OneDrive long-pole times are shown as a range because how much of one large site can restore in parallel is still being confirmed.</dd>";
   html += "<dt>Storage units</dt><dd>Every storage figure in the report uses one unit, GB or TB, chosen once from the size of the tenant (TB above 5 TB). Use the GB / TB switch in the header to change it for the whole report.</dd>";
   html += "<dt>Manual override</dt><dd>Set via the tier dropdown on any row, or via mass-reassignment on a filtered set. Overrides always win over the computed group and are flagged with an \"override\" badge. Use Export overrides to save them and pass the file back in via -OverridesFile on the next run so they persist.</dd>";
@@ -7688,7 +8531,7 @@ function buildCalibrationHtml(mode) {
   var html = title("Recovery model constants (calibration " + esc((DATA.meta && DATA.meta.calibrationVersion) || "v1") + ")");
   html += note("These are the throughput constants behind every recovery time in this report. They match the previous version of this assessment, so a repeat run on the same data produces the same recovery times. Source: Rubrik M365 recovery time model.");
   html += '<table class="' + T + '"><tbody>';
-  html += "<tr><td>Recent-data window (ABR looks back up to 7 days)</td><td" + N + ">" + state.recovery.windowDays + " days</td></tr>";
+  html += "<tr><td>Recent-data window (ABR looks back 1 to 30 days)</td><td" + N + ">" + state.recovery.windowDays + " days</td></tr>";
   html += "<tr><td>SharePoint/OneDrive throughput tier (automatic, from object counts)</td><td" + N + ">" + esc(model.spodTierBucket) + "</td></tr>";
   html += "<tr><td>Downtime cost per hour</td><td" + N + ">" + (state.recovery.costPerHour > 0 ? fmtMoney(state.recovery.costPerHour) : "not set (hours saved only)") + "</td></tr>";
   html += "<tr><td>RTO preset</td><td" + N + ">" + esc(state.recovery.rtoPreset) + "</td></tr>";
@@ -7737,10 +8580,16 @@ function szM(n) { var v = (parseFloat(n) || 0) / 1000000; return v.toFixed(6); }
 // ==================== Sizing ====================
 // Built from the data already collected. Full: from the object rows. Preview/Summary: from DATA.sizingAgg (whole-tenant
 // aggregates computed at generation time; no per-object rows are in those pages).
+// v2.0.1: sizing rows follow the scope VIEW (scoped or entire tenant) but always include SharePoint and Teams in full.
+var sizingViewOverride = null;
+function sizingRows(wl) {
+  if (typeof scopeRowsForSizing === "function") { return scopeRowsForSizing(wl, sizingViewOverride); }
+  return DATA.workloads[wl] || [];
+}
 function buildSizingSummaryFromRows() {
-  var mbRows = (DATA.workloads.mailboxes || []);
-  var odRows = (DATA.workloads.onedrive || []);
-  var spRows = (DATA.workloads.sharepoint || []);
+  var mbRows = sizingRows("mailboxes");
+  var odRows = sizingRows("onedrive");
+  var spRows = sizingRows("sharepoint");
 
   function metric(r, f) { return (r.metrics && typeof r.metrics[f] === "number") ? r.metrics[f] : 0; }
   function sumMetric(rows, f) { return rows.reduce(function (s, r) { return s + metric(r, f); }, 0); }
@@ -7825,7 +8674,7 @@ function licensePlanData() {
   if ((IS_PREVIEW || IS_SUMMARY) && DATA.sizingAgg && DATA.sizingAgg.licensePlans) {
     return { by: DATA.sizingAgg.licensePlans, total: DATA.sizingAgg.licensedUsers || 0, archiveAddon: DATA.sizingAgg.archiveAddon || 0 };
   }
-  var rows = (DATA.workloads.mailboxes || []).filter(function (r) { return r.MailboxClass === "Licensed"; });
+  var rows = sizingRows("mailboxes").filter(function (r) { return r.MailboxClass === "Licensed"; });
   var by = {}, archiveAddon = 0;
   rows.forEach(function (r) {
     var k = r.LicensePlan || "Other (unrecognized)";
@@ -7902,9 +8751,32 @@ function buildSizingTablesHtml(s, mode) {
   return h;
 }
 
+// v2.0.1: on a scoped run, put the scoped and entire-tenant totals side by side (the sizing tool needs both). SharePoint and Teams
+// are whole-tenant in both columns.
+function scopedSizingCompareHtml() {
+  if (typeof scopeActive !== "function" || !scopeActive() || IS_PREVIEW || IS_SUMMARY) { return ""; }
+  var ms = scopeMeta();
+  var keep = sizingViewOverride;
+  function sum(view) { sizingViewOverride = view; var r = buildSizingSummary(); sizingViewOverride = keep; return r; }
+  var sc = sum("scoped");
+  var tn = (ms.scopeOnly) ? null : sum("tenant");
+  function row(label, a, b, fmt) { return "<tr><td>" + label + "</td><td>" + fmt(a) + "</td><td>" + (b === null ? "&mdash;" : fmt(b)) + "</td></tr>"; }
+  function bytes(v) { return fmtStorage(v); }
+  function num(v) { return fmtNum(v); }
+  return '<div class="sizing-section"><h3>Scoped vs entire tenant</h3><p class="lede">Exchange and OneDrive in the scoped column are limited to <b>' + scopeGroupNames().map(esc).join(", ") + '</b> (' + fmtNum(ms.inScopeUsers || 0) + ' users). SharePoint and Teams cannot be split by user, so they are the same in both columns.' + (tn ? '' : ' This run kept only the scoped users, so the entire-tenant column is not available.') + '</p>' +
+    '<div class="table-wrap"><table class="exec-cost-table"><thead><tr><th></th><th>Scoped</th><th>Entire tenant</th></tr></thead><tbody>' +
+    row("Licensed users (estimate)", sc.licenseEstimate, tn ? tn.licenseEstimate : null, num) +
+    row("Total objects", sc.totalObjects, tn ? tn.totalObjects : null, num) +
+    row(storageHeader("Total protected storage"), sc.totalStorageBytes, tn ? tn.totalStorageBytes : null, bytes) +
+    row("Mailboxes", sc.ex.totalCount, tn ? tn.ex.totalCount : null, num) +
+    row("OneDrive accounts", sc.od.count, tn ? tn.od.count : null, num) +
+    row("SharePoint sites (whole tenant)", sc.sp.count, tn ? tn.sp.count : null, num) +
+    '</tbody></table></div></div>';
+}
+
 function renderSizingTab() {
   var s = buildSizingSummary();
-  var html = "<h2>M365 Sizing</h2>" +
+  var html = "<h2>M365 Sizing</h2>" + scopedSizingCompareHtml() +
     '<p class="lede">Tenant-wide capacity and object counts across Exchange, OneDrive, and SharePoint - independent of the criticality groups elsewhere in this report. Pulled from the same Graph usage reports already used for this assessment; no extra permissions required for the totals below. Send this tab along with your recovery metrics for Rubrik sizing.</p>';
 
   html += '<div class="sizing-section"><h3>Exchange Online</h3>' + buildSizingTablesHtml(s, "screen") + "</div>";
@@ -8151,7 +9023,8 @@ function buildPrintSummaryHtml() {
   html += '<div class="pr-section-title">Group Overview by Workload</div>';
   html += buildGroupOverviewTableHtml();
   html += '<div class="pr-subnote">' + esc(group4Disclaimer()) + "</div>";
-  html += '<div class="pr-footer">Recent-data window: ' + state.recovery.windowDays + " days &middot; SP/OD throughput tier: " + model.spodTierBucket + " &middot; Calibration " + esc((DATA.meta && DATA.meta.calibrationVersion) || "v1") + " &middot; Downtime cost: " + (state.recovery.costPerHour > 0 ? fmtMoney(state.recovery.costPerHour) + "/hour" : "not set") + ". Full per-group breakdown, flagged objects, and every assumption behind these numbers: see the Full Report PDF export.</div>";
+  var scopeLine = (typeof scopeLabelPlain === "function" && scopeLabelPlain()) ? ' <b>' + esc(scopeLabelPlain()) + '.</b>' : '';
+  html += '<div class="pr-footer">' + scopeLine + ' Recent-data window: ' + state.recovery.windowDays + " days &middot; SP/OD throughput tier: " + model.spodTierBucket + " &middot; Calibration " + esc((DATA.meta && DATA.meta.calibrationVersion) || "v1") + " &middot; Downtime cost: " + (state.recovery.costPerHour > 0 ? fmtMoney(state.recovery.costPerHour) + "/hour" : "not set") + ". Full per-group breakdown, flagged objects, and every assumption behind these numbers: see the Full Report PDF export.</div>";
   return html;
 }
 
@@ -8412,6 +9285,7 @@ var TOUR_STEPS_ALL = [
   { tab: "exec", selector: "#exec-worth", htmlBody: true, title: "Downtime Avoided", body: "Hours saved reaching Group 1 first. <b>Enter your hourly downtime cost</b> to see cost avoided." },
   { tab: "exec", selector: "#exec-concentration", title: "Why Order Matters", body: "The share of objects that carries most of the storage and recent activity." },
   { tab: "exec", selector: "#exec-ladder", title: "The Recovery Timeline", body: "Critical, Important and Standard users come back in order. Group 4 and the older data finish with mass recovery." },
+  { tab: "exec", selector: "#exec-stake", htmlBody: true, title: "What Is at Stake", body: "<b>Who is in Group 1, and what would stop if the busiest mailboxes, drives, sites and teams went down?</b> The data shows what is busiest; the conversation is about what that means for your business." },
   { tab: "exec", selector: null, htmlBody: true, title: "That Is the Whole Picture", body: "<b>Critical data back in hours, everything else by mass recovery.</b> Use the tour icon in the toolbar to run this again.", isFinal: true }
 ];
 var TOUR_STEPS = TOUR_STEPS_ALL.filter(function (st) { return !((IS_PREVIEW && st.fullOnly) || (!IS_PREVIEW && st.previewOnly)); });
@@ -8661,7 +9535,7 @@ function recomputeAll() {
   // v2.0: the old Recovery tab was merged into "Groups & Recovery Model" (groups), and a new
   // "Recovery Insights" tab was added. Steps are looked up by name so a build that does not include a
   // given renderer (e.g. a Summary-only build) still runs.
-  ["renderExecLean", "renderExecSummary", "renderPlaybookTab", "renderGroupsTab", "renderInsightsTab", "renderMethodologyTab", "renderSizingTab", "renderCompareTab"].forEach(function (name) {
+  ["renderExecLean", "renderBusinessImpactTab", "renderExecSummary", "renderPlaybookTab", "renderGroupsTab", "renderInsightsTab", "renderMethodologyTab", "renderSizingTab", "renderCompareTab"].forEach(function (name) {
     if (typeof window[name] === "function") { window[name](); }
   });
   enhanceTables(document);
@@ -8671,9 +9545,11 @@ function recomputeAll() {
 // Preview: banner + hide full-only toolbar items. Summary: nothing extra here.
 function renderModeChrome() {
   var banner = document.getElementById("pv-banner");
-  if (banner) { banner.innerHTML = (IS_PREVIEW ? previewBannerHtml() : "") + offlineBannerHtml(); }
+  if (banner) { banner.innerHTML = (IS_PREVIEW ? previewBannerHtml() : "") + offlineBannerHtml() + ((typeof scopeBannerHtml === "function") ? scopeBannerHtml() : ""); }
   document.body.classList.toggle("is-preview", IS_PREVIEW);
   document.body.classList.toggle("is-summary", IS_SUMMARY);
+  var impBtn = document.getElementById("impact-tab-btn");
+  if (impBtn) { impBtn.style.display = IS_SUMMARY ? "none" : ""; }
   Array.prototype.forEach.call(document.querySelectorAll(".full-only"), function (el) { el.style.display = (IS_PREVIEW || IS_SUMMARY) ? "none" : ""; });
   var note = document.getElementById("footer-note");
   if (note && IS_PREVIEW) {
@@ -8745,7 +9621,7 @@ function rowsToCsv(rows, columns) {
 // exportCriticalityGroupsCsv()'s actual file-download side effect, so it's
 // straightforward to unit test.
 function buildCriticalityGroupsCsvText() {
-  var columns = ["Workload", "Tier", "ObjectName", "Identifier", "SiteId", "Overridden", "OverrideReason", "ScorePct", "ItemCount", "ItemType", "StorageAmount", "StorageUnit", "JobTitle", "Department", "Manager", "EntraGroups", "LastActivityDate", "CriteriaTags"];
+  var columns = ["Workload", "Tier", "ObjectName", "Identifier", "SiteId", "Overridden", "OverrideReason", "ScorePct", "ItemCount", "ItemType", "StorageAmount", "StorageUnit", "JobTitle", "Department", "Manager", "EntraGroups", "LastActivityDate", "CriteriaTags", "Scope"];
   var rows = [];
   WORKLOAD_DEFS.forEach(function (wd) {
     var wdRows = DATA.workloads[wd.key] || [];
@@ -8770,7 +9646,8 @@ function buildCriticalityGroupsCsvText() {
         Manager: row.Manager || "",
         EntraGroups: (row.Groups || []).join("; "),
         LastActivityDate: row.LastActivityDate || "",
-        CriteriaTags: row.CriteriaTags || ""
+        CriteriaTags: row.CriteriaTags || "",
+        Scope: (typeof scopeLabelPlain === "function") ? scopeLabelPlain() : ""
       });
     });
   });
@@ -8832,6 +9709,7 @@ document.addEventListener("DOMContentLoaded", function () {
   document.querySelectorAll(".tab-btn").forEach(function (b) {
     b.addEventListener("click", function () { switchTab(b.getAttribute("data-tab")); });
   });
+  if (typeof scopeInit === "function") { scopeInit(); applyScopeView(); }
   initGroupCount();
   recomputeAll();
 });
@@ -8880,7 +9758,7 @@ function ConvertTo-ReportRows {
         [AllowEmptyCollection()] [Parameter(Mandatory)] [array]    $Data,
         [Parameter(Mandatory)] [string[]] $MetricFields
     )
-    $optionalPassthrough = @('JobTitle','Department','EmployeeType','Manager','ManagerChain','Groups','GroupIds','OfficeLocation','AccountEnabled','MailboxTypeHeuristic','MailboxClass','LicensePlan','HasArchiveAddon','RecipientType','HasArchive','HubSiteCandidate','HubSiteKeywordMatch','SiteUrl','SiteId','RootWebTemplate','OwnerUpn')
+    $optionalPassthrough = @('JobTitle','Department','EmployeeType','Manager','ManagerChain','Groups','GroupIds','OfficeLocation','AccountEnabled','MailboxTypeHeuristic','MailboxClass','LicensePlan','HasArchiveAddon','RecipientType','HasArchive','HubSiteCandidate','HubSiteKeywordMatch','SiteUrl','SiteId','RootWebTemplate','OwnerUpn','InScope')
     $rows = foreach ($row in $Data) {
         $metrics = @{}
         foreach ($f in $MetricFields) {
@@ -8930,9 +9808,9 @@ function ConvertTo-ReportRows {
 # or ActiveFiles7d. "activity" is the sum of TotalActivity.
 # ---------------------------------------------------------------------------
 $script:ReportRecoveryFields = @{
-    mailboxes  = @{ Item = 'ItemCount'; Storage = 'StorageUsedMB'; Recent = 'SendRecvActivity7d' }
-    onedrive   = @{ Item = 'FileCount'; Storage = 'StorageBytes';  Recent = 'ViewedOrEditedCount7d' }
-    sharepoint = @{ Item = 'FileCount'; Storage = 'StorageBytes';  Recent = 'ActiveFiles7d' }
+    mailboxes  = @{ Item = 'ItemCount'; Storage = 'StorageUsedMB'; Recent = 'SendRecvActivityEff' }
+    onedrive   = @{ Item = 'FileCount'; Storage = 'StorageBytes';  Recent = 'ViewedOrEditedCountEff' }
+    sharepoint = @{ Item = 'FileCount'; Storage = 'StorageBytes';  Recent = 'ActiveFilesEff' }
 }
 
 function Get-ReportTenantTotals {
@@ -8953,6 +9831,7 @@ function Get-ReportTenantTotals {
             itemCount   = [double](Get-FieldSum $rows $f.Item)
             storage     = [double](Get-FieldSum $rows $f.Storage)
             activity    = [double](Get-FieldSum $rows 'TotalActivity')
+            maxItemCount = $(if ($rows.Count -gt 0) { [double](($rows | Measure-Object -Property $f.Item -Maximum).Maximum) } else { 0.0 })
         }
     }
     $teamRows = @($Teams)
@@ -9132,11 +10011,13 @@ $script:ReportHtmlTemplate = @'
     <span>Generated: <b>__GENERATED__</b></span>
     <span id="hdr-calib"></span>
     <span id="hdr-unit"></span>
+    <span id="hdr-currency"></span>
     <span id="hdr-theme"></span>
   </div>
 </div>
 <div class="tabbar">
   <button class="tab-btn active" data-tab="exec">Executive Summary</button>
+  <button class="tab-btn" data-tab="impact" id="impact-tab-btn">Business Impact</button>
   <button class="tab-btn" data-tab="report">Report</button>
   <button class="tab-btn" data-tab="playbook">Recovery Playbook</button>
   <button class="tab-btn" data-tab="groups">Groups &amp; Recovery Model</button>
@@ -9180,6 +10061,10 @@ $script:ReportHtmlTemplate = @'
          back, what that is worth, and what could slow it down. Every block links to its detail. -->
     <div id="exec-lean"></div>
   </section>
+  <section class="tab-panel" data-tab-panel="impact" id="panel-impact">
+    <h2>Business Impact</h2>
+    <div id="impact-root"></div>
+  </section>
   <section class="tab-panel" data-tab-panel="report" id="panel-report">
     <h2>Report</h2>
     <p class="report-intro">The evidence behind the Executive Summary: the verdict, the recovery times by group, what drives them, how sensitive they are, and what to decide next. Every figure links to its detail on the Groups &amp; Recovery Model tab.</p>
@@ -9187,6 +10072,7 @@ $script:ReportHtmlTemplate = @'
     <div id="report-case"></div>
     <div id="report-by-group"></div>
     <div id="report-calendar"></div>
+    <div id="report-mbs"></div>
     <div id="report-drivers"></div>
     <div id="report-sensitivity"></div>
     <div id="report-concentration"></div>
@@ -9249,6 +10135,7 @@ function New-M365HtmlReport {
         [double]    $RecoveryWindowDays,
         [string]    $RecoveryLicenseTier,
         [double]    $DowntimeCostPerHour,
+        [string]    $Currency = 'USD',
         # NEW v3.0.0: resolved RTO targets (hours) + which preset won and why -
         # seeds the Recovery tab's live, adjustable RTO controls.
         [double]    $Group1TargetHours = 4,
@@ -9266,6 +10153,7 @@ function New-M365HtmlReport {
         $TenantTotals = $null,
         $TierAgg = $null,
         $SizingAgg = $null,
+        $Scope = $null,
         $Group1Profile = $null,
         $PriorRunData = $null
     )
@@ -9284,9 +10172,9 @@ function New-M365HtmlReport {
     # was several hundred MB - with headroom left). This does NOT eliminate the
     # ceiling - an extreme enough SINGLE workload could still someday exceed
     # it on its own; there is no dynamic chunking within a workload yet.
-    $mailboxesRows  = ConvertTo-ReportRows -Data $Mailboxes  -MetricFields @('SendRecvActivity','ReadActivity','Size','TotalActivity','ItemCount','StorageUsedMB','StorageBytes','SendRecvActivity7d')
-    $onedriveRows   = ConvertTo-ReportRows -Data $OneDrive   -MetricFields @('FileActivity','Storage','TotalActivity','FileCount','StorageUsedGB','StorageBytes','ViewedOrEditedCount','ViewedOrEditedCount7d')
-    $sharepointRows = ConvertTo-ReportRows -Data $SharePoint -MetricFields @('PageViews','ActiveFiles','Storage','TotalActivity','FileCount','StorageUsedGB','StorageBytes','ActiveFiles7d')
+    $mailboxesRows  = ConvertTo-ReportRows -Data $Mailboxes  -MetricFields @('SendRecvActivity','ReadActivity','Size','TotalActivity','ItemCount','StorageUsedMB','StorageBytes','SendRecvActivity7d','SendRecvActivity30d')
+    $onedriveRows   = ConvertTo-ReportRows -Data $OneDrive   -MetricFields @('FileActivity','Storage','TotalActivity','FileCount','StorageUsedGB','StorageBytes','ViewedOrEditedCount','ViewedOrEditedCount7d','ViewedOrEditedCount30d')
+    $sharepointRows = ConvertTo-ReportRows -Data $SharePoint -MetricFields @('PageViews','ActiveFiles','Storage','TotalActivity','FileCount','StorageUsedGB','StorageBytes','ActiveFiles7d','ActiveFiles30d')
     $teamsRows      = ConvertTo-ReportRows -Data $Teams      -MetricFields @('ActiveUsers','ChannelMsgs','Meetings','TotalActivity','ActiveUsersCount')
 
     $dataObject = [ordered]@{
@@ -9299,12 +10187,15 @@ function New-M365HtmlReport {
             group1Profile                = $Group1Profile
             generatedAt                  = (Get-Date).ToString('dddd, MMMM d, yyyy - h:mm tt')
             groupsRequested              = [bool]$Groups
+            scope                        = $Scope
             offlineMode                  = [bool]$script:Offline
             groupCount                   = [int]$CriticalGroupCount
             offlineMissing               = @($script:OfflineMissing)
+            window30dAvailable           = [bool]$script:Window30Available
             recoveryWindowDays           = $RecoveryWindowDays
             recoveryLicenseTierRequested = $RecoveryLicenseTier
             downtimeCostPerHour          = $DowntimeCostPerHour
+            currency                     = $Currency
             spodTierTable                = $script:SPODTierTable
             exBenchmark                  = $script:EXBenchmark
             # NEW v3.10.0: recovery time model constants - single
@@ -9384,7 +10275,7 @@ function New-M365HtmlReport {
     Assert-ValidReportJson -Json $reportTeamsJson      -Context 'the embedded HTML report-data-teams blob'
 
     $faviconB64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($script:RubrikBrandmarkSvg))
-    $allJs = @($script:ReportJsEngine, $script:ReportJsRecovery, $script:ReportJsUi, $script:ReportJsInsights, $script:ReportJsRenderA, $script:ReportJsRenderTables, $script:ReportJsRenderB, $script:ReportJsRenderRecovery, $script:ReportJsRenderC, $script:ReportJsTour, $script:ReportJsBootstrap) -join "`n"
+    $allJs = @($script:ReportJsEngine, $script:ReportJsRecovery, $script:ReportJsUi, $script:ReportJsInsights, $script:ReportJsRenderA, $script:ReportJsRenderTables, $script:ReportJsRenderB, $script:ReportJsRenderRecovery, $script:ReportJsImpact, $script:ReportJsScope, $script:ReportJsRenderC, $script:ReportJsTour, $script:ReportJsBootstrap) -join "`n"
 
     $html = $script:ReportHtmlTemplate
     $html = $html.Replace('__TITLE__', (ConvertTo-SafeHtml "Recovery Assessment - M365 - $CustomerLabel"))
@@ -9423,9 +10314,26 @@ function New-M365SummaryHtmlReport {
         [Parameter(Mandatory)] [hashtable] $CommonParams,
         [Parameter(Mandatory)] [string] $OutFile
     )
+    $sizingSp = $SharePoint
+    $scopeInfo = $CommonParams['Scope']
+    if ($scopeInfo -and $scopeInfo.active) {
+        # v2.0.1: a scoped Summary describes the scoped population only (Exchange + OneDrive; SharePoint/Teams are not modeled).
+        # Copies are re-scored and re-tiered so ranks are within the scoped users. Sizing still carries the whole-tenant SharePoint rows.
+        $mbS = @($Mailboxes | Where-Object { $_.InScope } | ForEach-Object { $_.PSObject.Copy() })
+        $odS = @($OneDrive  | Where-Object { $_.InScope } | ForEach-Object { $_.PSObject.Copy() })
+        $mbS = @(Add-CompositeScore -Data $mbS -MetricWeights $CommonParams['MailboxWeights'])
+        $odS = @(Add-CompositeScore -Data $odS -MetricWeights $CommonParams['OneDriveWeights'])
+        $mbItems = Get-FieldSum $mbS 'ItemCount'
+        $odItems = Get-FieldSum $odS 'FileCount'
+        $mbAvg = if ($mbItems -gt 0) { (Get-FieldSum $mbS 'StorageUsedMB') / $mbItems } else { 0 }
+        $odAvg = if ($odItems -gt 0) { (Get-FieldSum $odS 'StorageBytes') / $odItems } else { 0 }
+        $mbS = @(Add-BudgetTier -Data $mbS -InactiveCheckField 'TotalActivity' -AvgItemSize $mbAvg -SPODTier $null -WorkloadType 'EX' -TargetsMin $targetsMin -WindowFactor $tierWindowFactor)
+        $odS = @(Add-BudgetTier -Data $odS -InactiveCheckField 'TotalActivity' -AvgItemSize $odAvg -SPODTier $tierSpodTier -WorkloadType 'OD' -TargetsMin $targetsMin -WindowFactor $tierWindowFactor)
+        $Mailboxes = $mbS; $OneDrive = $odS; $SharePoint = @(); $Teams = @()
+    }
     $tierAgg   = Get-ReportTierAgg      -Mailboxes $Mailboxes -OneDrive $OneDrive -SharePoint $SharePoint -Teams $Teams
     $totals    = Get-ReportTenantTotals -Mailboxes $Mailboxes -OneDrive $OneDrive -SharePoint $SharePoint -Teams $Teams
-    $sizingAgg = Get-ReportSizingAgg    -Mailboxes $Mailboxes -OneDrive $OneDrive -SharePoint $SharePoint
+    $sizingAgg = Get-ReportSizingAgg    -Mailboxes $Mailboxes -OneDrive $OneDrive -SharePoint $sizingSp
     $g1Profile = Get-ReportGroup1Profile -Mailboxes $Mailboxes -OneDrive $OneDrive
     $splat = @{} + $CommonParams
     $splat['Mailboxes']     = @()
@@ -9447,7 +10355,7 @@ function New-M365SummaryHtmlReport {
 
 #region ---------- Main ----------
 
-Write-Host "=== Recovery Assessment - M365 (v2.0.0) ===" -ForegroundColor Cyan
+Write-Host "=== Recovery Assessment - M365 (v2.0.1) ===" -ForegroundColor Cyan
 
 # NEW 2026-09-22: found in field use from a customer - a very large tenant
 # (hundreds of thousands of objects across all four workloads) crashed with a raw
@@ -9482,9 +10390,19 @@ New-Item -ItemType Directory -Path $rawDir -Force | Out-Null
 # Always written, no side effects - the guided (not automated) Enterprise App path.
 Get-EnterpriseAppSetupGuideText | Set-Content -Path (Join-Path $OutputPath 'EnterpriseApp-Setup-Guide.md') -Encoding UTF8
 
+# v2.0.1: recovery windows above 7 days need the D30 reports. Offline, a missing 30-day export caps the window at 7 days.
+$script:Window30Available = $true
 if ($Offline) { Test-OfflineInputs -Path $OfflinePath -Period $Period } else {
 Assert-GraphModules -DetailedSizing:$DetailedSizing
 Connect-Assessment -Groups:$Groups -TenantId $TenantId -ClientId $ClientId -CertificateThumbprint $CertificateThumbprint -GraphTimeoutSeconds $GraphTimeoutSeconds
+}
+
+if ($Offline -and (@($script:OfflineMissing | Where-Object { $_ -like '*_30d.csv' }).Count -gt 0)) {
+    $script:Window30Available = $false
+    if ($RecoveryWindowDays -gt 7) {
+        Write-Warning "The 30-day exports are missing, so the recovery window is limited to 7 days for this offline run (was $RecoveryWindowDays)."
+        $RecoveryWindowDays = 7
+    }
 }
 
 $groupsNote = if ($Groups) { " Entra ID group membership (Group.Read.All) is also being resolved for bulk group-based selection." } else { " -NoGroups was passed: Group.Read.All was NOT requested and the group filter/mass-reassign-by-group workflow will be unavailable this run." }
@@ -9526,6 +10444,7 @@ $results = @{}
 # ---------------------------------------------------------------------------
 Write-Host "`n--- Collecting raw usage data ---" -ForegroundColor Yellow
 $mailboxesRaw = @(Get-MailboxCriticality -Period $Period -WorkDir $rawDir)
+$mailboxesRaw = @(Add-EffectiveRecent -Data $mailboxesRaw -Field7d 'SendRecvActivity7d' -Field30d 'SendRecvActivity30d' -EffField 'SendRecvActivityEff' -RecoveryWindowDays $RecoveryWindowDays)
 Write-Host ("{0,-24} {1,5} rows" -f 'Mailboxes', $mailboxesRaw.Count) -ForegroundColor Gray
 
 # NEW v3.17.0: license-based mailbox classification, done HERE (before the
@@ -9577,6 +10496,7 @@ else {
     Write-Warning "License data was not available (user enrichment failed or returned nothing), so mailboxes could not be classified as licensed vs shared. All mailboxes are included and shown as Unclassified; Licensed users and Shared Mailboxes will show as not collected."
 }
 $onedriveRaw = @(Get-OneDriveCriticality -Period $Period -WorkDir $rawDir)
+$onedriveRaw = @(Add-EffectiveRecent -Data $onedriveRaw -Field7d 'ViewedOrEditedCount7d' -Field30d 'ViewedOrEditedCount30d' -EffField 'ViewedOrEditedCountEff' -RecoveryWindowDays $RecoveryWindowDays)
 Write-Host ("{0,-24} {1,5} rows" -f 'OneDrive', $onedriveRaw.Count) -ForegroundColor Gray
 
 $teams = @(Get-TeamsCriticality -Period $Period -WorkDir $rawDir)
@@ -9604,8 +10524,41 @@ $exactTeamSiteUrls = if ($Offline) { $null } else { Get-ExactTeamSiteUrls -Teams
 
 $sharepointResult = Get-SharePointCriticality -Period $Period -WorkDir $rawDir -IncludeGroupConnectedSites:$IncludeGroupConnectedSites -ExactTeamSiteKeys $exactTeamSiteUrls
 $sharepointRaw = @($sharepointResult.Sites)
+$sharepointRaw = @(Add-EffectiveRecent -Data $sharepointRaw -Field7d 'ActiveFiles7d' -Field30d 'ActiveFiles30d' -EffField 'ActiveFilesEff' -RecoveryWindowDays $RecoveryWindowDays)
 $sharepointExcluded = @($sharepointResult.Excluded)
 Write-Host ("{0,-24} {1,5} rows  (excluded as OneDrive/Team: {2})" -f 'SharePoint', $sharepointRaw.Count, $sharepointExcluded.Count) -ForegroundColor Gray
+
+# v2.0.1: -EntraIdGroup scope. Flags every mailbox and OneDrive account InScope (Full report keeps all rows so the view can be switched in the browser).
+$scopeMetaTable = $null
+$script:SpodScaleTenant = 0   # Full keeps every row, so the whole-tenant object count is already what Resolve-RecoveryLicenseTier sees
+$sharepointSizingRows = @($sharepointRaw)
+if ($ScopeActive) {
+    Write-Host "`n--- Scope: Entra ID group(s) ---" -ForegroundColor Yellow
+    $scopeResolved = Resolve-ScopeGroups -Names $scopeGroupNames
+    foreach ($r in $mailboxesRaw) { Add-Member -InputObject $r -NotePropertyName 'InScope' -NotePropertyValue ([bool]$scopeResolved.UpnSet.Contains([string]$r.Identifier)) -Force }
+    foreach ($r in $onedriveRaw)  { Add-Member -InputObject $r -NotePropertyName 'InScope' -NotePropertyValue ([bool]$scopeResolved.UpnSet.Contains([string]$r.OwnerUpn)) -Force }
+    $scopeMbIn = @($mailboxesRaw | Where-Object { $_.InScope }).Count
+    $scopeOdIn = @($onedriveRaw  | Where-Object { $_.InScope }).Count
+    if (($scopeMbIn + $scopeOdIn) -eq 0) {
+        throw "-EntraIdGroup: none of the group members matched a mailbox or OneDrive account in the usage reports. If the reports show concealed (hashed) names, turn off 'Display concealed user, group, and site names in all reports' (Microsoft 365 admin center > Settings > Org settings > Services > Reports) and run again."
+    }
+    $scopeSharedOut = @($mailboxesRaw | Where-Object { (-not $_.InScope) -and $_.MailboxClass -eq 'Shared' }).Count
+    $scopeSpodScale = [math]::Max($onedriveRaw.Count, $sharepointRaw.Count)
+    Write-Host ("Scope matched {0:N0} of {1:N0} mailboxes and {2:N0} of {3:N0} OneDrive accounts. Shared, group and room mailboxes are not attributed to a user and are left out of the scoped view ({4:N0}). SharePoint and Teams are always whole-tenant." -f $scopeMbIn, $mailboxesRaw.Count, $scopeOdIn, $onedriveRaw.Count, $scopeSharedOut) -ForegroundColor Gray
+    $scopeMetaTable = [ordered]@{
+        active                  = $true
+        groups                  = @($scopeResolved.Groups)
+        inScopeUsers            = [int]$scopeResolved.UpnSet.Count
+        mailboxesInScope        = [int]$scopeMbIn
+        onedriveInScope         = [int]$scopeOdIn
+        sharedMailboxesExcluded = [int]$scopeSharedOut
+        scopeOnly               = [bool]$ScopeOnly
+        includeSpTeamsDefault   = $false
+        spodScaleCount          = [int]$scopeSpodScale
+    }
+} elseif ($ScopeOnly) {
+    Write-Warning '-ScopeOnly has no effect without -EntraIdGroup.'
+}
 
 # ---------------------------------------------------------------------------
 # RTO TARGET / PRESET RESOLUTION - resolved early so the console/manifest and
@@ -9617,41 +10570,48 @@ Write-Host "`n--- RTO target resolution ---" -ForegroundColor Yellow
 $earlyEstimateMin = Get-FullTenantRecoveryEstimate -SharePoint $sharepointRaw -OneDrive $onedriveRaw -Mailboxes $mailboxesRaw -RecoveryLicenseTier $RecoveryLicenseTier
 Write-Host ("Early full-tenant recovery estimate: {0:N1} hr ({1:N1} days) - drives -RTOPreset Auto only" -f ($earlyEstimateMin/60), ($earlyEstimateMin/1440)) -ForegroundColor Gray
 
-# Auto threshold: >= 5 days (7200 min) picks Enterprise (24/120/240h), else Standard (4/24/72h).
-$autoEnterpriseThresholdMin = 7200
+# v2.0.1: Auto picks the preset from the early full-tenant Mass estimate:
+#   3 days or less -> Compact (1/2/4 h), 3 to 10 days -> Standard (4/24/72 h), 10 to 45 days -> Enterprise (24/120/240 h),
+#   over 45 days -> Large (72/240/480 h).
+# The v3.10.0 degenerate-spread guard stays: if a larger preset's Group 1 budget would swallow a whole workload's ABR population
+# (leaving that workload's Groups 2/3 empty), Auto steps down one preset at a time.
+$autoCompactMaxMin = 4320
+$autoStandardMaxMin = 14400
+$autoEnterpriseMaxMin = 64800
 switch ($RTOPreset) {
+    'Compact'    { $g1 = 1.0;  $g2 = 2.0;   $g3 = 4.0;   $resolvedPresetLabel = 'Compact';    $presetReason = 'Compact preset explicitly requested (-RTOPreset Compact).' }
     'Standard'   { $g1 = 4.0;  $g2 = 24.0;  $g3 = 72.0;  $resolvedPresetLabel = 'Standard';   $presetReason = 'Standard preset explicitly requested (-RTOPreset Standard).' }
     'Enterprise' { $g1 = 24.0; $g2 = 120.0; $g3 = 240.0; $resolvedPresetLabel = 'Enterprise'; $presetReason = 'Enterprise preset explicitly requested (-RTOPreset Enterprise).' }
+    'Large'      { $g1 = 72.0; $g2 = 240.0; $g3 = 480.0; $resolvedPresetLabel = 'Large';      $presetReason = 'Large preset explicitly requested (-RTOPreset Large).' }
     'Custom'     { $g1 = $Group1TargetHours; $g2 = $Group2TargetHours; $g3 = $Group3TargetHours; $resolvedPresetLabel = 'Custom'; $presetReason = 'Custom preset explicitly requested (-RTOPreset Custom) - using -Group1/2/3TargetHours values as given.' }
     default {
         # Auto
-        if ($earlyEstimateMin -ge $autoEnterpriseThresholdMin) {
-            # Size alone favors Enterprise's generous budget - but NEW
-            # v3.10.0: check whether Enterprise's OWN Group 1 budget (24h)
-            # would swallow ANY ONE workload's entire active population by
-            # itself (the MIN across SP/OD/EX - see Get-WholeTenantABRMinutes
-            # for why MIN, not MAX, is the right check). If a tenant's total
-            # data is huge but even one workload's ABR/hot-data footprint is
-            # tiny, that workload's Group 1 absorbs everything and ITS
-            # Groups 2/3 come up empty - a degenerate, non-differentiated
-            # spread that defeats the point of showing a criticality-tiered
-            # recovery. In that case, fall back to Standard despite tenant
-            # size.
-            $wholeTenantWindowFactor = [math]::Max(0, [math]::Min(7, $RecoveryWindowDays)) / 7
+        $band = 'Standard'
+        if ($earlyEstimateMin -le $autoCompactMaxMin) { $band = 'Compact' }
+        elseif ($earlyEstimateMin -le $autoStandardMaxMin) { $band = 'Standard' }
+        elseif ($earlyEstimateMin -le $autoEnterpriseMaxMin) { $band = 'Enterprise' }
+        else { $band = 'Large' }
+        $sizeBand = $band
+        $stepNote = ''
+        if ($band -eq 'Enterprise' -or $band -eq 'Large') {
+            # Would this preset's own Group 1 budget swallow ANY ONE workload's entire active population (the MIN across SP/OD/EX,
+            # see Get-WholeTenantABRMinutes)? If so that workload's Groups 2/3 come up empty, so step down.
+            $wholeTenantWindowFactor = Get-RecentWindowFactor -RecoveryWindowDays $RecoveryWindowDays
             $wholeTenantABRMin = Get-WholeTenantABRMinutes -SharePoint $sharepointRaw -OneDrive $onedriveRaw -Mailboxes $mailboxesRaw -RecoveryLicenseTier $RecoveryLicenseTier -WindowFactor $wholeTenantWindowFactor
-            $enterpriseGroup1BudgetMin = 24.0 * 60
-
-            if ($wholeTenantABRMin -le $enterpriseGroup1BudgetMin) {
-                $g1 = 4.0; $g2 = 24.0; $g3 = 72.0; $resolvedPresetLabel = 'Standard'
-                $presetReason = "Auto-suggested 'Standard' - tenant size alone favored Enterprise (early full-tenant recovery estimate {0:N1} hr, threshold >= {1:N0} hr / 5 days), but at least one workload's entire active population fits inside Enterprise's own Group 1 budget (easiest-to-swallow workload's whole-population ABR time is {2:N1} min, versus a {3:N0} min / 24 hr budget) - that would produce a degenerate all-in-Group-1 spread with Groups 2/3 empty for that workload, so Standard's tighter budgets were used instead for a healthier tier distribution." -f ($earlyEstimateMin/60), ($autoEnterpriseThresholdMin/60), $wholeTenantABRMin, $enterpriseGroup1BudgetMin
-            } else {
-                $g1 = 24.0; $g2 = 120.0; $g3 = 240.0; $resolvedPresetLabel = 'Enterprise'
-                $presetReason = "Auto-suggested 'Enterprise' - early full-tenant recovery estimate is {0:N1} hr (threshold: >= {1:N0} hr / 5 days picks Enterprise), and even the easiest-to-swallow workload's whole-population ABR time ({2:N1} min) exceeds Enterprise's own Group 1 budget ({3:N0} min / 24 hr), confirming a healthy multi-group spread is achievable across all workloads." -f ($earlyEstimateMin/60), ($autoEnterpriseThresholdMin/60), $wholeTenantABRMin, $enterpriseGroup1BudgetMin
+            if ($band -eq 'Large' -and $wholeTenantABRMin -le (72.0 * 60)) { $band = 'Enterprise' }
+            if ($band -eq 'Enterprise' -and $wholeTenantABRMin -le (24.0 * 60)) { $band = 'Standard' }
+            if ($band -ne $sizeBand) {
+                $stepNote = (" Tenant size alone favored '{0}', but a workload's entire active population fits inside that preset's own Group 1 budget (easiest-to-swallow workload's whole-population ABR time is {1:N1} min), which would leave Groups 2/3 empty for that workload, so a tighter preset was used." -f $sizeBand, $wholeTenantABRMin)
             }
-        } else {
-            $g1 = 4.0; $g2 = 24.0; $g3 = 72.0; $resolvedPresetLabel = 'Standard'
-            $presetReason = "Auto-suggested 'Standard' - early full-tenant recovery estimate is {0:N1} hr (threshold: >= {1:N0} hr / 5 days picks Enterprise)." -f ($earlyEstimateMin/60), ($autoEnterpriseThresholdMin/60)
         }
+        switch ($band) {
+            'Compact'    { $g1 = 1.0;  $g2 = 2.0;   $g3 = 4.0 }
+            'Standard'   { $g1 = 4.0;  $g2 = 24.0;  $g3 = 72.0 }
+            'Enterprise' { $g1 = 24.0; $g2 = 120.0; $g3 = 240.0 }
+            'Large'      { $g1 = 72.0; $g2 = 240.0; $g3 = 480.0 }
+        }
+        $resolvedPresetLabel = $band
+        $presetReason = ("Auto-suggested '{0}' - early full-tenant recovery estimate is {1:N1} hr ({2:N1} days). Bands: up to 3 days Compact, 3 to 10 days Standard, 10 to 45 days Enterprise, over 45 days Large.{3}" -f $band, ($earlyEstimateMin/60), ($earlyEstimateMin/1440), $stepNote)
     }
 }
 
@@ -9687,7 +10647,7 @@ $targetsMin = [double[]]@(($Group1TargetHours * 60.0), ($Group2TargetHours * 60.
 # per-workload processing - so Mailboxes/OneDrive/SharePoint's tiering walk
 # and Build-RecoveryModel's console-summary figures use the exact same SP/OD
 # throughput tier and 0-7 day window scaling. See the Methodology tab.
-$tierWindowFactor = [math]::Max(0, [math]::Min(7, $RecoveryWindowDays)) / 7
+$tierWindowFactor = Get-RecentWindowFactor -RecoveryWindowDays $RecoveryWindowDays
 $tierSpodScale = [math]::Max($onedriveRaw.Count, $sharepointRaw.Count)
 $tierSpodTier = Resolve-RecoveryLicenseTier -Requested $RecoveryLicenseTier -ObjectScale $tierSpodScale
 
@@ -9711,7 +10671,7 @@ $mailboxes = @(Add-UserEnrichment -Data $mailboxes -EnrichmentIndex $userEnrichm
 $mailboxes = @(Add-TitleWeightScore -Data $mailboxes -TitleWeights $TitleWeights)
 $MailboxWeights = $MailboxWeights + @{ TitleWeight = $TitleWeightContribution }
 # NEW v3.17.0: mailbox classification (Add-MailboxTypeHeuristic) already ran right after raw collection, before exclusion of unlicensed mailboxes.
-$mailboxes = @(Add-RecentDataEstimate -Data $mailboxes -TotalItemField 'ItemCount' -TotalStorageField 'StorageUsedMB' -RecentItemField 'SendRecvActivity7d')
+$mailboxes = @(Add-RecentDataEstimate -Data $mailboxes -TotalItemField 'ItemCount' -TotalStorageField 'StorageUsedMB' -RecentItemField 'SendRecvActivityEff')
 $mailboxes = @(Add-CompositeScore -Data $mailboxes -MetricWeights $MailboxWeights)
 $mailboxes = @(Add-CriteriaTags -Data $mailboxes -MetricWeights $MailboxWeights)
 $mailboxItemTotal = Get-FieldSum $mailboxes 'ItemCount'
@@ -9725,7 +10685,7 @@ $onedrive = $onedriveRaw
 $onedrive = @(Add-UserEnrichment -Data $onedrive -EnrichmentIndex $userEnrichment -UpnField 'OwnerUpn')
 $onedrive = @(Add-TitleWeightScore -Data $onedrive -TitleWeights $TitleWeights)
 $OneDriveWeights = $OneDriveWeights + @{ TitleWeight = $TitleWeightContribution }
-$onedrive = @(Add-RecentDataEstimate -Data $onedrive -TotalItemField 'FileCount' -TotalStorageField 'StorageBytes' -RecentItemField 'ViewedOrEditedCount7d')
+$onedrive = @(Add-RecentDataEstimate -Data $onedrive -TotalItemField 'FileCount' -TotalStorageField 'StorageBytes' -RecentItemField 'ViewedOrEditedCountEff')
 $onedrive = @(Add-CompositeScore -Data $onedrive -MetricWeights $OneDriveWeights)
 $onedrive = @(Add-CriteriaTags -Data $onedrive -MetricWeights $OneDriveWeights)
 $onedriveItemTotal = Get-FieldSum $onedrive 'FileCount'
@@ -9744,7 +10704,7 @@ $results['Teams'] = Export-WorkloadResult -Data $teams -Name 'Teams' -OutDir $Ou
 Write-Host "`n--- SharePoint Sites ---" -ForegroundColor Yellow
 $sharepoint = $sharepointRaw
 $sharepoint = @(Add-HubSiteFlag -Data $sharepoint -Keywords $HubSiteKeywords -Bonus $HubSiteBonus)
-$sharepoint = @(Add-RecentDataEstimate -Data $sharepoint -TotalItemField 'FileCount' -TotalStorageField 'StorageBytes' -RecentItemField 'ActiveFiles7d')
+$sharepoint = @(Add-RecentDataEstimate -Data $sharepoint -TotalItemField 'FileCount' -TotalStorageField 'StorageBytes' -RecentItemField 'ActiveFilesEff')
 $sharepoint = @(Add-CompositeScore -Data $sharepoint -MetricWeights $SharePointWeights)
 foreach ($row in $sharepoint) { $row._Score = [math]::Min(1.0, $row._Score + $row.HubSiteBonus) }
 $sharepoint = @(Add-CriteriaTags -Data $sharepoint -MetricWeights $SharePointWeights)
@@ -9795,7 +10755,7 @@ foreach ($tn in @('Critical Group 1','Critical Group 2','Critical Group 3')) {
 }
 if ($DowntimeCostPerHour -gt 0) {
     $savedHrs = [math]::Max(0, ($recoveryModel.FullRestoreUnprioritizedMin - $group1CumMin) / 60)
-    Write-Host ("Downtime cost avoided (Group 1 online early): {0:C0}" -f ($savedHrs * $DowntimeCostPerHour)) -ForegroundColor Gray
+    Write-Host ("Downtime cost avoided (Group 1 online early): {0:N0} {1}" -f ($savedHrs * $DowntimeCostPerHour), $Currency) -ForegroundColor Gray
 }
 
 $runId = [guid]::NewGuid().ToString('N').Substring(0,12)
@@ -9843,6 +10803,7 @@ if (-not $SkipHtmlReport) {
         RecoveryWindowDays      = $RecoveryWindowDays
         RecoveryLicenseTier     = $RecoveryLicenseTier
         DowntimeCostPerHour     = $DowntimeCostPerHour
+        Currency                = $Currency
         PriorRunData            = $priorRunData
         Group1TargetHours       = $Group1TargetHours
         Group2TargetHours       = $Group2TargetHours
@@ -9850,6 +10811,7 @@ if (-not $SkipHtmlReport) {
         RTOPresetResolved       = $resolvedPresetLabel
         RTOPresetReason         = $presetReason
         DetailedSizingRequested = [bool]$DetailedSizing
+        Scope                   = $scopeMetaTable
         Sizing                  = $detailedSizingResult
     }
     # v2.0: aggregate-only companion (same engine, buildMode 'summary'): no per-object data, safe to
@@ -9866,7 +10828,13 @@ if (-not $SkipHtmlReport) {
         Write-Host "  at $($_.InvocationInfo.PositionMessage)" -ForegroundColor DarkGray
     }
     try {
-        $htmlReportPath = New-M365HtmlReport -Mailboxes $mailboxes -OneDrive $onedrive -SharePoint $sharepoint -Teams $teams `
+        $fullMailboxes = $mailboxes; $fullOneDrive = $onedrive
+        if ($scopeMetaTable -and $ScopeOnly) {
+            $fullMailboxes = @($mailboxes | Where-Object { $_.InScope })
+            $fullOneDrive  = @($onedrive  | Where-Object { $_.InScope })
+            Write-Host '-ScopeOnly: out-of-scope users are not embedded in the Interactive report.' -ForegroundColor Gray
+        }
+        $htmlReportPath = New-M365HtmlReport -Mailboxes $fullMailboxes -OneDrive $fullOneDrive -SharePoint $sharepoint -Teams $teams `
             @commonReportParams -BuildMode 'full' `
             -OutFile (Join-Path $OutputPath 'Interactive_CriticalityAssessment_Report.html')
         Write-Host "Interactive report        ->  $htmlReportPath" -ForegroundColor Gray
@@ -9891,7 +10859,7 @@ if (-not $SkipHtmlReport) {
 }
 
 $manifest = @"
-Recovery Assessment - M365 - Run Manifest (v2.0.0)
+Recovery Assessment - M365 - Run Manifest (v2.0.1)
 Run time (UTC):        $((Get-Date).ToUniversalTime())
 Usage report period:   $Period
 Tier split (Teams only): $($TierSplit -join ' / ')
