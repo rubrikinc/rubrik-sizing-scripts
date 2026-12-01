@@ -25,6 +25,13 @@ a zip holds, so rebuild whenever the code changes.
 - `docs/`: user guide, permissions, troubleshooting (every fix in the run summary links to it), the run log, the
   PowerShell parameter mapping and the tool's comparison with PowerShell.
 
+## Using a zip in a cloud shell
+
+Upload the zip with the shell's upload action, unzip it (`unzip file.zip` in bash, `Expand-Archive file.zip .` in
+PowerShell) and follow `QUICKSTART.md`. Only the install needs the network, and only to `pypi.org` and
+`files.pythonhosted.org`; nothing is cloned from GitHub. A scan that outlasts the session is continued by running the
+same command again with `--resume` (the QUICKSTART says how).
+
 ## Message to send with a zip
 
 > Please run the Rubrik cloud sizing tool for <cloud>. Unzip the attached file and follow its `QUICKSTART.md`: install,

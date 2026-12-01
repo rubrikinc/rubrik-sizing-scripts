@@ -44,7 +44,9 @@ quickstart() {
    export AWS_PROFILE=<your-profile>'
       run='.venv/bin/python main.py --output ./output'
       more='- Several accounts: `--sso`, `--org` or `--profiles` (see docs/user-guide.md).
-- Cost Explorer is billed per request; add `--no-cost` to skip it.'
+- Cost Explorer is billed per request; add `--no-cost` to skip it.
+- In AWS CloudShell, a scan of the one account you opened it in needs no sign-in. For several accounts through
+  IAM Identity Center, run the sign-in command from step 3 first.'
       ;;
     azure)
       title="Azure"; cli="Azure CLI (\`az\`)"; python="3.10"
@@ -76,7 +78,12 @@ Version: \`${COMMIT}\` (${DATE}). Read-only: the tool only reads your cloud's in
 - The ${cli}, signed in with read access (see docs/permissions.md).
 
 ## Steps
-1. Unzip and open a terminal in this folder.
+1. Unzip it and go into the folder it creates (the commands are the same in bash and in PowerShell, except the unzip):
+   \`\`\`bash
+   unzip rubrik-cloud-sizing-${cloud}-${COMMIT}.zip
+   cd rubrik-cloud-sizing-${cloud}
+   \`\`\`
+   In PowerShell use \`Expand-Archive rubrik-cloud-sizing-${cloud}-${COMMIT}.zip .\` instead of \`unzip\`.
 2. Install (once):
    \`\`\`bash
    python3 -m venv .venv
@@ -100,6 +107,21 @@ ${sign_in}
   Windows, use \`.venv\\Scripts\\\` instead of \`.venv/bin/\`.
 - In a cloud shell (AWS CloudShell, Azure Cloud Shell, Google Cloud Shell) you are already signed in: skip step 3.
 ${more}
+
+## In a cloud shell
+- Upload the zip with the shell's upload action (the menu you use to download files), then do steps 1 to 4 above from
+  the folder it was uploaded to. The install needs \`pypi.org\` and \`files.pythonhosted.org\`; nothing is cloned
+  from GitHub.
+- Azure Cloud Shell asks you to create or choose a storage account the first time. Accept it: \`~/clouddrive\` is kept
+  between sessions. The commands above write to \`./output\`; to keep the results there, add \`--output ~/clouddrive/output\`.
+- The shell is recycled after a period of inactivity (the provider sets how long). Keep this folder and the output
+  folder where your shell keeps files between sessions.
+
+## If the run is interrupted
+A long scan can end when a session ends or the connection drops. Open a new session and run the same command again,
+from the same folder and with the same options, adding \`--resume\`. Finished units are not scanned again. \`--fresh\`
+deletes the unfinished run and starts over; \`--keep-partial\` (with \`--resume\`) keeps units that finished with gaps.
+Without one of them, a terminal asks what to do. A scan of one AWS account has nothing to resume.
 EOF
 }
 

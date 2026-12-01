@@ -48,6 +48,39 @@ Azure subscription you can read, and every GCP project you can read. To scan les
 command-line flags as described next. For a first look at what a scan would touch, add `--preflight-only` and nothing is
 collected.
 
+## Ways to run it
+
+There are four routes. They run the same tool with the same flags; they differ in how the tool gets to the machine.
+
+| Route | What you use | On your own machine | In a cloud shell |
+|-------|--------------|---------------------|------------------|
+| One-liner | the command above | needs `bash`, `curl` and a signed-in cloud CLI | paste it |
+| Command builder | `docs/run-guides/<cloud>-run-guide.html` makes `run-<cloud>-sizing.sh` with the options you ticked | sign in first, then `bash run-<cloud>-sizing.sh` | upload the file with the shell's upload action, then `bash run-<cloud>-sizing.sh`; it clones from `github.com` and installs from `pypi.org` |
+| Zip | `rubrik-cloud-sizing-<cloud>-<commit>.zip` from `packaging/make_cloud_zips.sh`, or one you were sent | unzip, create the virtual environment, run `main.py` as its `QUICKSTART.md` says | upload the zip, unzip it, then the same steps; no clone from GitHub, only `pypi.org` for the install |
+| A checkout | the repository, as in "Run it on your own machine instead" below | the same steps by hand | not needed |
+
+Every flag is listed by `python main.py --help` (from a zip: `.venv/bin/python main.py --help`).
+
+## First run in a cloud shell
+
+- **Sign-in.** The shell is already signed in to what you opened it for. AWS CloudShell uses the account you opened it
+  in; for several accounts through IAM Identity Center run `aws sso login` first, as in the quick start. Google Cloud
+  Shell charges API calls to its current project: if you get `USER_PROJECT_DENIED`, run
+  `unset GOOGLE_CLOUD_QUOTA_PROJECT` (or set it to a project where you have Service Usage Consumer) and run again.
+- **Azure Cloud Shell asks for storage the first time.** It asks you to create or choose a storage account. Accept it:
+  the shell keeps `~/clouddrive`, the file share in that account, between sessions, and the tool writes its results
+  there when you do not give `--output`.
+- **Python.** The shells already have it; check with `python3 --version`. The tools need 3.9 (AWS) or 3.10 (Azure, GCP)
+  or newer, as in "Before you start".
+- **Where files live.** The shell itself is recycled after a period of inactivity, and the provider sets how long, so
+  check the length in the provider's documentation. Keep the folder you run in, and the output folder, where the shell
+  keeps files between sessions (Azure: `~/clouddrive`). With the command builder, the script writes its output next to
+  itself unless you give an absolute output folder.
+- **A long scan can outlast the session.** Open a new session and run the same command again, from the same folder and
+  with the same flags, adding `--resume`. Accounts, subscriptions or projects that finished are not scanned again.
+  Without `--resume` or `--fresh`, a terminal asks what to do. A scan of one AWS account is one unit, so there is
+  nothing to resume. A script made by the command builder asks the same question when you run it again.
+
 ## Before you start
 
 | | In a cloud shell (the quick start) | On your own machine |
