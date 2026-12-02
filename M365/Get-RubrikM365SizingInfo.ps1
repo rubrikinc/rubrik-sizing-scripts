@@ -300,6 +300,24 @@ function Get-RecoverableItemsInfo {
     return $RIFItemsStatistics
 }
 
+# Convert a SecureString to plaintext without relying on ConvertFrom-SecureString -AsPlainText,
+# which requires PowerShell 7.0+ and fails on Windows PowerShell 5.1.
+function ConvertFrom-SecureStringToPlainText {
+    param (
+        [Parameter(Mandatory)]
+        [SecureString]$SecureString
+    )
+
+    $bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($SecureString)
+    try {
+        return [System.Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr)
+    } finally {
+        if ($bstr -ne [IntPtr]::Zero) {
+            [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
+        }
+    }
+}
+
 function Get-AccessToken {
     param (
         [string]$ClientId,
@@ -468,7 +486,7 @@ if ($UseAppAccess -eq $true) {
         Write-Host "Connecting to the Microsoft Exchange Online Module to gather per-mailbox In Place Archive stats."
         try {
             $clientSecretSecure = Read-Host -Prompt "Password for user $clientId" -AsSecureString
-            $clientSecret = ConvertFrom-SecureString -SecureString $clientSecretSecure -AsPlainText   # legit:ignore
+            $clientSecret = ConvertFrom-SecureStringToPlainText -SecureString $clientSecretSecure   # legit:ignore
             $token = Get-AccessToken -clientId $clientId -clientSecret $clientSecret -tenantId $tenantId
             Connect-ExchangeOnlineForSizing -AccessToken $token -Organization $tenantId
             # Cache credentials so long-running loops can refresh the EXO token without re-prompting.
