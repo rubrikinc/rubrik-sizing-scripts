@@ -935,8 +935,14 @@ fieldset.locked-controls input, fieldset.locked-controls select, fieldset.locked
 .ins-table-head h3, #insights-baseline h3 { margin:1rem 0 .5rem; }
 .ins-filter { font-size:.9rem; color:var(--text-muted, #D9D9D9); }
 .ins-clear { background:transparent; color:var(--accent-teal, #04CAB9); border:0; text-decoration:underline; cursor:pointer; font:inherit; }
-.ins-table td.ins-why { min-width:280px; max-width:520px; font-size:.85rem; line-height:1.4; }
-.ins-table td.ins-flags { min-width:160px; }
+/* The global tbody td rule is white-space:nowrap, which beat the width limits here and let the long
+   "Why it is flagged" sentence (and the flag chips) run on in one line over the neighbouring columns.
+   Free-text columns wrap inside a fixed width; short columns stay on one line. */
+.ins-table td { vertical-align:top; }
+.ins-table thead th { white-space:normal; vertical-align:bottom; line-height:1.25; min-width:5.5rem; }
+.ins-table td.ins-obj { white-space:normal; overflow-wrap:anywhere; width:220px; min-width:180px; max-width:280px; line-height:1.35; }
+.ins-table td.ins-flags { white-space:normal; width:190px; min-width:160px; max-width:230px; }
+.ins-table td.ins-why { white-space:normal; overflow-wrap:break-word; width:380px; min-width:280px; max-width:460px; font-size:.85rem; line-height:1.4; }
 .ins-table tr.ins-excluded td { background:rgba(251, 58, 115, .08); }
 .ins-chip { display:inline-block; font-size:.72rem; font-weight:700; padding:.1rem .5rem; border-radius:999px; border:1px solid var(--accent-cyan, #1BBCF3); color:var(--accent-cyan, #1BBCF3); margin:.1rem .15rem .1rem 0; white-space:nowrap; }
 .ins-chip.excl { border-color:var(--alert, #FB3A73); color:var(--alert, #FB3A73); }
@@ -2886,7 +2892,7 @@ function insightsTableHtml() {
     var excl = e.excluded ? (state.insights.exclude ? "Excluded" : "Included") : "Included";
     h += "<tr" + (e.excluded && state.insights.exclude ? ' class="ins-excluded"' : "") + ">" +
       "<td>" + meta.label + "</td>" +
-      '<td><span class="linkout" ' + navAttr("groups:grp-by-workload:wl-" + e.wl) + ">" + esc(insightIdentity(e.row)) + "</span></td>" +
+      '<td class="ins-obj"><span class="linkout" ' + navAttr("groups:grp-by-workload:wl-" + e.wl) + ">" + esc(insightIdentity(e.row)) + "</span></td>" +
       '<td class="ins-flags">' + e.flags.map(function (f) { return '<span class="ins-chip' + (INSIGHT_FLAGS[f].excl ? " excl" : "") + '">' + INSIGHT_FLAGS[f].label + "</span>"; }).join(" ") + "</td>" +
       '<td class="ins-why">' + esc(e.reason) + "</td>" +
       '<td class="num" data-sort="' + Math.round(e.storageBytes) + '">' + fmtStorageNum(e.storageBytes) + "</td>" +
@@ -6366,46 +6372,153 @@ function getGroup1Snapshot() {
 }
 
 function tourOpenControls() { if (typeof openAcc === "function") { openAcc("grp-controls-acc"); } }
-// v2.0 walkthrough. fullOnly steps are skipped in the Preview (its controls are locked); previewOnly steps are skipped in Full.
-var TOUR_STEPS_ALL = [
-  { tab: "exec", selector: null, htmlBody: true, title: "Welcome to the Recovery Assessment", body: "<b>If SaaS went down right now, who needs to be back first, and how fast?</b> This overview answers that. We will <b>come back to the Executive Summary</b> at the end, once we have shown how every number on it is built." },
 
-  { tab: "groups", fullOnly: true, before: tourOpenControls, selector: "#scoring-panel", htmlBody: true, title: "Step 1: Live Scoring Controls", body: "We <b>stack-rank every user and site</b> by how much they use M365 to do their job: mail, files, pages, meetings. The more someone uses it, the more important it is to their role. Job titles and other signals add to the score. <b>Change a weight and everything recomputes.</b>" },
-  { tab: "groups", fullOnly: true, before: tourOpenControls, selector: "#recovery-inputs-panel", htmlBody: true, title: "Step 2: Recovery Modeling", body: "<b>How many days back do we restore in the first pass?</b> The default is 7 days of recent data. Add your <b>downtime cost per hour</b> and the hours saved turn into cost avoided." },
-  { tab: "groups", fullOnly: true, before: tourOpenControls, selector: "#rto-panel", htmlBody: true, title: "Step 3: The Recovery Window (RTO)", body: "<b>This is the window of time you have to recover as many objects and items as possible.</b> We cut the ranked list to fit inside it. A <b>larger window fits more objects</b> into each group; a tighter window keeps the group small." },
-  { tab: "groups", fullOnly: true, before: tourOpenControls, selector: "#grp-headline", title: "Group 1, By the Numbers",
-    body: function () {
-      var snap = getGroup1Snapshot();
-      tourState.g1Before = snap;
-      return "Right now <b>" + fmtNum(snap.count) + " objects</b> fit inside Group 1's <b>" + snap.hours + "-hour</b> Recovery Window. Try changing the window and watch the count move.";
-    }
-  },
-  { tab: "groups", fullOnly: true, before: tourOpenControls, selector: "#group1-target-input", title: "Try It Yourself", body: "Change the Group 1 Recovery Window, then back again. A bigger window fits more objects in Group 1. Click Continue when you are ready.", manualAdvance: true },
-  { tab: "groups", fullOnly: true, selector: "#grp-headline", title: "Group 1, Updated",
-    body: function () {
-      var before = tourState.g1Before;
-      var after = getGroup1Snapshot();
-      if (!before) { return "Group 1 now has <b>" + fmtNum(after.count) + " objects</b> at a " + after.hours + "-hour window."; }
-      var delta = after.count - before.count, abs = Math.abs(delta);
-      var verb = delta > 0 ? "an increase" : (delta < 0 ? "a decrease" : "no change");
-      return "You moved the window from " + before.hours + " hr to " + after.hours + " hr. Group 1 went from <b>" + fmtNum(before.count) + "</b> to <b>" + fmtNum(after.count) + "</b> objects, " + verb + " of <b>" + fmtNum(abs) + "</b>.";
-    }
-  },
-  { tab: "groups", previewOnly: true, before: tourOpenControls, selector: "#grp-controls", htmlBody: true, title: "How Group 1 Was Built", body: "Every user and site is ranked by how much they use M365, then the ranked list is cut to fit the Recovery Window. These settings are <b>locked in the Preview</b>; the full assessment lets you change them." },
-  { tab: "groups", previewOnly: true, selector: "#grp-headline", title: "Group 1 at a Glance", body: "The users and sites that fit inside the Group 1 Recovery Window, and how soon they are back." },
+// ---------------------------------------------------------------------------
+// Two-part tour: the business "why" first, a checkpoint, then the technical "how".
+//   Part 1, "Business Case" (9 steps, Executive Summary tab): dependency on M365, what stops if data is
+//   lost, who the business leans on, why recovery order matters, and what ordered recovery is worth.
+//   Step 9 is a checkpoint (checkpoint: true): "Show me how it works" continues, "End tour" stops, and
+//   there is no Skip link, so a reader who only wants the business case can leave cleanly.
+//   Part 2, "How It Works": what the Report tab shows and how the scoring controls, Recovery Window and
+//   Group 1 are built. Full has a hands-on step (change the window, see the delta); Preview has the
+//   same controls locked, so it narrates them instead.
+// Step properties: tab, selector (null = centered card, no spotlight), before (function run after the tab
+// switch), title, body (string, or function returning trusted HTML), htmlBody (body is trusted hand-written
+// HTML with <b> tags), manualAdvance (button reads Continue), isFinal (shows Restart Tour),
+// part (string label; the counter then reads "<part> N of M", counted within that part), checkpoint.
+// Steps without a part keep the plain "Step N of M" counter.
+// Builds: Full uses TOUR_STEPS_FULL, Preview uses TOUR_STEPS_PREVIEW, Summary has no tour (aggregates only,
+// no controls or rows to walk through; the toolbar icon and welcome card are suppressed).
+// ---------------------------------------------------------------------------
 
-  { tab: "report", selector: "#report-by-group", htmlBody: true, title: "Recovery by Group", body: "Each group's objects, storage and <b>time to critical data</b>, against how long a full restore takes." },
-  { tab: "report", selector: "#report-calendar", htmlBody: true, title: "If Recovery Started Today", body: "<b>Look ahead from today.</b> Which projects, launches or audits fall inside the outage? Would they be affected?" },
-  { tab: "report", selector: "#report-g1list", htmlBody: true, title: "Who Is in Group 1", body: "<b>The people and sites your business runs on.</b> Review the list with the business owners, then use the Group 1 list to move anyone who belongs elsewhere." },
+// Part 1 is shared. Two bodies differ in Preview (cost entry and Group 1 changes are locked there).
+var TOUR_BUSINESS_CASE = [
+  { part: "Business Case", tab: "exec", selector: null, htmlBody: true,
+    title: "Your Business Runs on M365",
+    body: "<b>Email, files, sites and Teams are where the work happens.</b> Contracts, approvals, customer conversations, financials and project plans all live here. <b>If it were gone this morning, what would stop first?</b>" },
 
-  { tab: "exec", selector: "#exec-fast", title: "Critical Data Back", body: "How fast your most critical users are back, versus a full restore." },
-  { tab: "exec", selector: "#exec-worth", htmlBody: true, title: "Downtime Avoided", body: "Hours saved reaching Group 1 first. <b>Enter your hourly downtime cost</b> to see cost avoided." },
-  { tab: "exec", selector: "#exec-concentration", title: "Why Order Matters", body: "The share of objects that carries most of the storage and recent activity." },
-  { tab: "exec", selector: "#exec-ladder", title: "The Recovery Timeline", body: "Critical, Important and Standard users come back in order. Group 4 and the older data finish with mass recovery." },
-  { tab: "exec", selector: "#exec-stake", htmlBody: true, title: "What Is at Stake", body: "<b>Who is in Group 1, and what would stop if the busiest mailboxes, drives, sites and teams went down?</b> The data shows what is busiest; the conversation is about what that means for your business." },
-  { tab: "exec", selector: null, htmlBody: true, title: "That Is the Whole Picture", body: "<b>Critical data back in hours, everything else by mass recovery.</b> Use the tour icon in the toolbar to run this again.", isFinal: true }
+  { part: "Business Case", tab: "exec", selector: null, htmlBody: true,
+    title: "It Does Not Take an Outage",
+    body: "Microsoft keeps the service running. <b>Keeping your data recoverable is your job.</b> One ransomware event that encrypts OneDrive, one admin who deletes the wrong site, or one compromised mailbox that gets purged, and <b>work stops for those people until the data is back.</b>" },
+
+  { part: "Business Case", tab: "exec", selector: "#exec-stake .imp-top", htmlBody: true,
+    title: "If These Went Down, What Would Stop?",
+    body: "<b>These are the most active mailboxes, OneDrives, sites and Teams in your organization.</b> Think about what each one supports: closing deals, running payroll, serving customers, reporting to leadership. <b>That is the work that stops if this data is lost or corrupted.</b>" },
+
+  { part: "Business Case", tab: "exec", selector: "#exec-g1snap", htmlBody: true,
+    title: "The People Your Business Leans On",
+    body: "<b>Every user and site is ranked by how much they rely on M365.</b> The top tier is Group 1. These are the departments and roles that have to come back first." },
+
+  { part: "Business Case", tab: "exec", selector: "#exec-concentration", htmlBody: true,
+    title: "Why Order Matters",
+    body: "<b>A small share of your users and sites carries most of the activity.</b> Restoring everything at once treats them all the same. Restoring in order gets the business moving sooner." },
+
+  { part: "Business Case", tab: "exec", selector: "#exec-fast", htmlBody: true,
+    title: "Critical Data Back in Hours",
+    body: "How fast Group 1 is back, <b>versus waiting for a full restore of everything.</b>" },
+
+  { part: "Business Case", tab: "exec", selector: "#exec-worth", htmlBody: true,
+    title: "Downtime Avoided",
+    body: IS_PREVIEW
+      ? "The hours saved by bringing Group 1 back first. <b>The full assessment turns this into cost avoided</b> once you enter your hourly downtime cost."
+      : "The hours saved by bringing Group 1 back first. <b>Enter your hourly downtime cost</b> to see what that is worth." },
+
+  { part: "Business Case", tab: "exec", selector: "#exec-ladder", htmlBody: true,
+    title: "The Recovery Timeline",
+    body: "Critical users first, then Important, then Standard. <b>Everything else follows with mass recovery.</b>" },
+
+  { part: "Business Case", tab: "exec", selector: null, htmlBody: true, checkpoint: true,
+    title: "That Is the Business Case",
+    body: IS_PREVIEW
+      ? "<b>Who matters most, how fast they are back, and what it is worth.</b> Stop here, or continue to see what we analyzed and how Group 1 was built."
+      : "<b>Who matters most, how fast they are back, and what it is worth.</b> Stop here, or continue to see what we analyzed and how to tune it." }
 ];
-var TOUR_STEPS = TOUR_STEPS_ALL.filter(function (st) { return !((IS_PREVIEW && st.fullOnly) || (!IS_PREVIEW && st.previewOnly)); });
+
+// Shared "How It Works" openers: the Report tab.
+var TOUR_REPORT_STEPS = [
+  { part: "How It Works", tab: "report", selector: "#report-by-group", htmlBody: true,
+    title: "Recovery by Group",
+    body: "Each group's objects, storage and <b>time to critical data</b>, against how long a full restore takes." },
+
+  { part: "How It Works", tab: "report", selector: "#report-calendar", htmlBody: true,
+    title: "If Recovery Started Today",
+    body: "<b>Look ahead from today.</b> Which projects, launches or audits fall inside the outage? Would they be affected?" }
+];
+
+var TOUR_FINAL_STEP = { part: "How It Works", tab: "exec", selector: null, htmlBody: true, isFinal: true,
+  title: "Back to the Question",
+  body: "<b>Who needs to be back first, and how fast?</b> Now you know, and you know how we got there. Use the tour icon in the toolbar to run this again." };
+
+var TOUR_STEPS_FULL = TOUR_BUSINESS_CASE.concat(
+  [
+    { part: "How It Works", tab: "report", selector: "#report-g1list", htmlBody: true,
+      title: "Who Is in Group 1",
+      body: "<b>The people and sites your business runs on.</b> Review this list with your business owners, then use the Group 1 list to move anyone who belongs in a different group." }
+  ],
+  TOUR_REPORT_STEPS,
+  [
+    { part: "How It Works", tab: "groups", before: tourOpenControls, selector: "#scoring-panel", htmlBody: true,
+      title: "How We Rank: Scoring Controls",
+      body: "We <b>stack-rank every user and site</b> by how much they use M365 to do their job: mail, files, pages, meetings. The more someone uses it, the more important it is to their role. Job titles and other signals add to the score. <b>Change a weight and everything recomputes.</b>" },
+
+    { part: "How It Works", tab: "groups", before: tourOpenControls, selector: "#recovery-inputs-panel", htmlBody: true,
+      title: "Recovery Modeling",
+      body: "<b>How many days back do we restore in the first pass?</b> The default is 7 days of recent data. Add your <b>downtime cost per hour</b> and the hours saved turn into cost avoided." },
+
+    { part: "How It Works", tab: "groups", before: tourOpenControls, selector: "#rto-panel", htmlBody: true,
+      title: "The Recovery Window (RTO)",
+      body: "<b>This is the window of time you have to recover as many objects and items as possible.</b> We cut the ranked list to fit inside it. A <b>larger window fits more objects</b> into each group; a tighter window keeps the group small." },
+
+    { part: "How It Works", tab: "groups", before: tourOpenControls, selector: "#grp-headline",
+      title: "Group 1, By the Numbers",
+      body: function () {
+        var snap = getGroup1Snapshot();
+        tourState.g1Before = snap;
+        return "Right now <b>" + fmtNum(snap.count) + " objects</b> fit inside Group 1's <b>" + snap.hours + "-hour</b> Recovery Window. Try changing the window and watch the count move.";
+      } },
+
+    { part: "How It Works", tab: "groups", before: tourOpenControls, selector: "#group1-target-input", manualAdvance: true,
+      title: "Try It Yourself",
+      body: "Change the Group 1 Recovery Window, then back again. A bigger window fits more objects in Group 1. Click Continue when you are ready." },
+
+    { part: "How It Works", tab: "groups", selector: "#grp-headline",
+      title: "Group 1, Updated",
+      body: function () {
+        var before = tourState.g1Before;
+        var after = getGroup1Snapshot();
+        if (!before) { return "Group 1 now has <b>" + fmtNum(after.count) + " objects</b> at a " + after.hours + "-hour window."; }
+        var delta = after.count - before.count, abs = Math.abs(delta);
+        var verb = delta > 0 ? "an increase" : (delta < 0 ? "a decrease" : "no change");
+        return "You moved the window from " + before.hours + " hr to " + after.hours + " hr. Group 1 went from <b>" + fmtNum(before.count) + "</b> to <b>" + fmtNum(after.count) + "</b> objects, " + verb + " of <b>" + fmtNum(abs) + "</b>.";
+      } },
+
+    TOUR_FINAL_STEP
+  ]
+);
+
+// Preview: same flow, but the scoring controls are locked and only Group 1 rows are in the file, so Part 2
+// narrates how Group 1 was built instead of inviting edits.
+var TOUR_STEPS_PREVIEW = TOUR_BUSINESS_CASE.concat(
+  [
+    { part: "How It Works", tab: "report", selector: "#report-g1list", htmlBody: true,
+      title: "Who Is in Group 1",
+      body: "<b>The people and sites your business runs on.</b> Review this list with your business owners to confirm it matches who the business really depends on." }
+  ],
+  TOUR_REPORT_STEPS,
+  [
+    { part: "How It Works", tab: "groups", before: tourOpenControls, selector: "#grp-controls", htmlBody: true,
+      title: "How Group 1 Was Built",
+      body: "Every user and site is ranked by how much they use M365, then the ranked list is cut to fit the Recovery Window. These settings are <b>locked in the Preview</b>; the full assessment lets you change them." },
+
+    { part: "How It Works", tab: "groups", selector: "#grp-headline",
+      title: "Group 1 at a Glance",
+      body: "The users and sites that fit inside the Group 1 Recovery Window, and how soon they are back." },
+
+    TOUR_FINAL_STEP
+  ]
+);
+
+var TOUR_STEPS = IS_SUMMARY ? [] : (IS_PREVIEW ? TOUR_STEPS_PREVIEW : TOUR_STEPS_FULL);
 
 var tourState = { active: false, stepIndex: 0, g1Before: null };
 
@@ -6419,19 +6532,21 @@ function tourStorageAvailable() {
 }
 
 function tourShouldAutoShowWelcome() {
+  if (IS_SUMMARY) { return false; }
   if (!tourStorageAvailable()) { return true; }
   try { return window.localStorage.getItem("m365TourDontShow") !== "1"; } catch (e) { return true; }
 }
 
 function showTourWelcome() {
+  if (IS_SUMMARY) { return; }
   if (document.getElementById("tour-welcome-backdrop")) { return; }
   var backdrop = document.createElement("div");
   backdrop.className = "tour-welcome-backdrop";
   backdrop.id = "tour-welcome-backdrop";
   backdrop.innerHTML =
     '<div class="tour-welcome-card">' +
-      '<div class="tour-welcome-title">Take a 2-minute tour?</div>' +
-      '<div class="tour-welcome-body">We\'ll walk through how this report prioritizes recovery - starting with how users are scored, then the Recovery Window, then who is in Group 1, and finally how it rolls up into the Executive Summary.</div>' +
+      '<div class="tour-welcome-title">Take a quick tour?</div>' +
+      '<div class="tour-welcome-body">We\'ll start with why recovery order matters to your business, then you can choose to see how the analysis works.</div>' +
       '<div class="tour-welcome-actions">' +
         '<button class="tour-btn tour-btn-primary" onclick="closeTourWelcome(); startTour();">Start Tour</button>' +
         '<button class="tour-btn tour-btn-secondary" onclick="closeTourWelcome();">Skip for now</button>' +
@@ -6451,8 +6566,10 @@ function closeTourWelcome() {
 }
 
 function startTour() {
+  if (IS_SUMMARY || TOUR_STEPS.length === 0) { return; }
   tourState.active = true;
   tourState.stepIndex = 0;
+  document.removeEventListener("keydown", tourKeydownHandler);
   document.addEventListener("keydown", tourKeydownHandler);
   renderTourStep();
 }
@@ -6541,6 +6658,18 @@ function tourPlaceTooltip(vr, tooltip) {
   tooltip.style.left = pos.left + "px";
 }
 
+// Counter text: "Business Case 3 of 9" for steps that carry a part label (counted within that part),
+// otherwise the plain "Step N of M".
+function tourCounterText(step) {
+  var idx = tourState.stepIndex;
+  if (!step.part) { return "Step " + (idx + 1) + " of " + TOUR_STEPS.length; }
+  var total = 0, pos = 0;
+  TOUR_STEPS.forEach(function (s, i) {
+    if (s.part === step.part) { total++; if (i <= idx) { pos++; } }
+  });
+  return step.part + " " + pos + " of " + total;
+}
+
 function paintTourStep(step) {
   if (!tourState.active) { return; }
   var backdrop = document.getElementById("tour-overlay-backdrop");
@@ -6575,10 +6704,9 @@ function paintTourStep(step) {
     spotlight.style.height = (rect.height + pad * 2) + "px";
   } else {
     if (spotlight) { spotlight.style.display = "none"; }
-    // NEW: no specific target for this step (the welcome/analogy/closing
-    // steps) - dim+blur the whole page behind the centered tooltip instead
-    // of leaving it fully visible, so there's nothing pulling attention away
-    // from text that isn't about what's on screen right now.
+    // No specific target for this step (intro, checkpoint and closing
+    // steps): dim+blur the whole page behind the centered tooltip so nothing
+    // pulls attention away from text that is not about what is on screen.
     backdrop.classList.add("dimmed");
   }
 
@@ -6597,25 +6725,30 @@ function paintTourStep(step) {
   // function that reads live tiering state and returns pre-built HTML (bold
   // tags around the numbers) - trusted since it's our own generated markup,
   // not user input, so it skips esc() unlike the hard-coded string steps.
-  // step.htmlBody: true marks a small set of hand-authored static strings
-  // that intentionally include <b> tags around key phrases (reviewer
-  // feedback asked for bolded concepts on the analogy/human-framing steps)
-  // - trusted since it's hardcoded copy we wrote, not user input. Every
-  // other string step is still run through esc() as before.
+  // step.htmlBody: true marks hand-authored static strings that intentionally
+  // include <b> tags around key phrases - trusted since it's hardcoded copy
+  // we wrote, not user input. Every other string step is still run through esc().
   var bodyHtml = typeof step.body === "function" ? step.body() : (step.htmlBody ? step.body : esc(step.body));
   var restartBtn = step.isFinal ? '<button class="tour-btn tour-btn-secondary" onclick="startTour()">Restart Tour</button>' : "";
 
+  // A checkpoint is a fork: continue into the technical walkthrough, or end here (End tour replaces Skip tour).
+  var actions;
+  if (step.checkpoint) {
+    actions = '<button class="tour-btn tour-btn-secondary" onclick="endTour()">End tour</button>' +
+      '<button class="tour-btn tour-btn-primary" onclick="tourNext()">Show me how it works &rarr;</button>';
+  } else {
+    actions = restartBtn +
+      '<button class="tour-skip" onclick="endTour()">Skip tour</button>' +
+      '<button class="tour-btn tour-btn-primary" onclick="tourNext()">' + nextLabel + "</button>";
+  }
+
   tooltip.innerHTML =
-    '<div class="tour-tooltip-step">Step ' + (tourState.stepIndex + 1) + " of " + TOUR_STEPS.length + '</div>' +
+    '<div class="tour-tooltip-step">' + esc(tourCounterText(step)) + '</div>' +
     '<div class="tour-tooltip-title">' + esc(step.title) + '</div>' +
     '<div class="tour-tooltip-body">' + bodyHtml + '</div>' +
     '<div class="tour-tooltip-actions">' +
       backBtn +
-      '<span style="display:flex;gap:.6rem;align-items:center;">' +
-        restartBtn +
-        '<button class="tour-skip" onclick="endTour()">Skip tour</button>' +
-        '<button class="tour-btn tour-btn-primary" onclick="tourNext()">' + nextLabel + "</button>" +
-      "</span>" +
+      '<span style="display:flex;gap:.6rem;align-items:center;">' + actions + "</span>" +
     "</div>";
 
   if (!target) {
@@ -6628,15 +6761,20 @@ function paintTourStep(step) {
   }
 }
 
-// Separate DOMContentLoaded listener from the main bootstrap one below -
-// multiple listeners on the same event coexist fine, and this keeps the
-// tour fully independent of (and safely removable from) recomputeAll()'s
-// own startup sequence.
+// Separate DOMContentLoaded listener from the main bootstrap one - multiple
+// listeners on the same event coexist fine, and this keeps the tour fully
+// independent of (and safely removable from) recomputeAll()'s startup sequence.
+// Summary has no tour: hide the toolbar icon and never show the welcome card.
 document.addEventListener("DOMContentLoaded", function () {
+  if (IS_SUMMARY) {
+    Array.prototype.forEach.call(document.querySelectorAll('[onclick="startTour()"]'), function (el) { el.style.display = "none"; });
+    return;
+  }
   if (tourShouldAutoShowWelcome()) {
     setTimeout(showTourWelcome, 500);
   }
 });
+
 function recomputeAll() {
   WORKLOAD_DEFS.forEach(function (wd) { computeScoresAndTiers(wd.key); });
   if (typeof computeInsights === "function") { computeInsights(); }
