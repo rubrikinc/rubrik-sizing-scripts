@@ -11,7 +11,9 @@ policies had no data in the test vaults; their tests only check what the code pr
 routing, the join), not a match with PowerShell.
 """
 
+import dataclasses
 import json
+import os
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -412,3 +414,175 @@ def test_az_enum_helpers_keep_unknown_names_as_text_and_none_as_none():
     assert csv_export._az_enum(table, None) is None and csv_export._az_enum(table, "") is None
     assert csv_export._az_enums(table, ["A", "Z"]) == [1, "Z"]
     assert csv_export._az_enums(table, None) == []
+
+
+def test_policy_json_writes_datetime_values_instead_of_failing():
+    """A customer run died with "Object of type datetime is not JSON serializable" while writing
+    a policy file: a time in the REST payload reached json.dumps as a datetime. Times are written
+    like the other timestamps in the file, in UTC."""
+    from datetime import datetime, timedelta, timezone
+
+    utc = datetime(2023, 7, 18, 5, 0, tzinfo=timezone.utc)
+    offset = datetime(2023, 7, 18, 1, 0, tzinfo=timezone(timedelta(hours=-4)))
+    schedule = {
+        "schedulePolicyType": "SimpleSchedulePolicyV2",
+        "scheduleRunFrequency": "Hourly",
+        "hourlySchedule": {
+            "interval": 4,
+            "scheduleWindowStartTime": utc,
+            "scheduleWindowDuration": 12,
+        },
+    }
+    retention = {
+        "retentionPolicyType": "LongTermRetentionPolicy",
+        "dailySchedule": {
+            "retentionTimes": [utc, offset],
+            "retentionDuration": {"count": 7, "durationType": "Days"},
+        },
+    }
+    row = _build(
+        {
+            "backupManagementType": "AzureIaasVM",
+            "policyType": "V2",
+            "schedulePolicy": schedule,
+            "retentionPolicy": retention,
+        }
+    )
+    written = json.loads(csv_export._render_ps_json([row]))
+    assert written["SchedulePolicy"]["HourlySchedule"]["WindowStartTime"] == "2023-07-18T05:00:00Z"
+    assert written["RetentionPolicy"]["DailySchedule"]["RetentionTimes"] == [
+        "2023-07-18T05:00:00Z",
+        "2023-07-18T05:00:00Z",
+    ]
+
+
+def test_json_default_does_not_claim_a_naive_datetime_is_utc():
+    from datetime import datetime, timedelta, timezone
+
+    naive = csv_export._render_json([{"x": datetime(2026, 1, 2, 3, 4, 5)}])
+    assert json.loads(naive) == [{"x": "2026-01-02T03:04:05"}]
+    offset = timezone(timedelta(hours=2))
+    aware = csv_export._render_json([{"x": datetime(2026, 1, 2, 5, 4, 5, tzinfo=offset)}])
+    assert json.loads(aware) == [{"x": "2026-01-02T03:04:05Z"}]
+
+
+def test_json_default_handles_date_timedelta_enum_and_rejects_unknown_types():
+    import enum
+    from datetime import date, timedelta
+
+    class Kind(enum.Enum):
+        DAILY = "Daily"
+
+    written = csv_export._render_json(
+        [
+            {
+                "d": date(2026, 1, 2),
+                "t": timedelta(days=1, hours=2, minutes=3, seconds=4),
+                "e": Kind.DAILY,
+            }
+        ]
+    )
+    assert json.loads(written) == [{"d": "2026-01-02", "t": "P1DT2H3M4S", "e": "Daily"}]
+    with pytest.raises(TypeError):
+        csv_export._render_json([{"x": object()}])
+
+
+def test_one_unbuildable_file_does_not_stop_the_others(monkeypatch, caplog):
+    """A file whose rows or renderer raise is logged and left out; every other file is written."""
+    specs = csv_export._active_specs
+
+    def boom(rows):
+        raise TypeError("unserializable")
+
+    def with_broken(result):
+        active = specs(result)
+        broken = [s for s in active if s.renderer is csv_export._render_ps_json]
+        assert broken, "need a JSON policy spec to break"
+        victim = broken[0]
+        patched = [
+            dataclasses.replace(s, renderer=boom) if s is victim else s for s in active
+        ]
+        return patched, victim
+
+    result = {"skipped": []}
+    patched, victim = with_broken(result)
+    monkeypatch.setattr(csv_export, "_active_specs", lambda r: patched)
+    failed: list[str] = []
+    with caplog.at_level("WARNING"):
+        files = csv_export.build_csv_files(result, "stamp", failed=failed)
+    assert not any(name.startswith(victim.prefix) for name in files)
+    assert failed == [victim.prefix]
+    others = [s.prefix for s in patched if s is not victim]
+    assert any(name.startswith(p) for p in others for name in files), "other files were lost"
+    assert any("Could not write" in r.message and "TypeError" in r.message for r in caplog.records)
+    assert "render failed" in caplog.text and "test_vault_items_csv.py" in caplog.text
+    assert "unserializable" not in caplog.text
+
+
+def test_failing_rows_are_reported_and_the_others_still_written(monkeypatch):
+    result = {"skipped": []}
+    active = csv_export._active_specs(result)
+    victim = active[0]
+
+    def boom(ctx, res):
+        raise KeyError("secret-customer-value")
+
+    patched = [dataclasses.replace(s, rows=boom) if s is victim else s for s in active]
+    monkeypatch.setattr(csv_export, "_active_specs", lambda r: patched)
+    failed: list[str] = []
+    files = csv_export.build_csv_files(result, "stamp", failed=failed)
+    assert failed == [victim.prefix]
+    assert len(files) >= 1
+
+
+def test_anonymizer_failure_is_not_swallowed(monkeypatch):
+    """Later files are labelled against the mapping built so far, so the run must stop."""
+    result = {"skipped": []}
+    active = csv_export._active_specs(result)
+    victim = next(s for s in active if s.anonymize)
+
+    def rows(ctx, res):
+        return [{"Name": "x"}]
+
+    patched = [dataclasses.replace(s, rows=rows) if s is victim else s for s in active]
+    monkeypatch.setattr(csv_export, "_active_specs", lambda r: patched)
+    anonymizer = Anonymizer()
+
+    def boom(row):
+        raise RuntimeError("mapping broke")
+
+    monkeypatch.setattr(anonymizer, "anonymize_row", boom)
+    with pytest.raises(RuntimeError):
+        csv_export.build_csv_files(result, "stamp", anonymizer)
+
+
+def test_unwritable_file_is_reported_and_no_partial_file_is_left(tmp_path, monkeypatch):
+    real_open = open
+    target = {}
+
+    class Failing:
+        def __init__(self, path):
+            self.f = real_open(path, "w")
+            target["path"] = path
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            self.f.close()
+
+        def write(self, text):
+            self.f.write("partial")
+            raise OSError("disk full")
+
+    def fake_open(path, *args, **kwargs):
+        if str(path).endswith(".csv") and not target:
+            return Failing(path)
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", fake_open)
+    failed: list[str] = []
+    paths = csv_export.write_csv_files({"skipped": []}, str(tmp_path), "S", failed=failed)
+    assert len(failed) == 1
+    assert not os.path.exists(target["path"])
+    assert os.path.join(str(tmp_path), failed[0]) not in paths

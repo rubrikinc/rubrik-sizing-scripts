@@ -14,13 +14,18 @@ no rows is empty (no header), as PowerShell writes it. Files use
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
+import traceback
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime, timedelta, timezone
+from enum import Enum
 from typing import Any, Callable, Optional
 
 from anonymize import Anonymizer, file_rank
+
+logger = logging.getLogger(__name__)
 
 FILE_TIMESTAMP_FORMAT = "%Y-%m-%d_%H%M"
 
@@ -1289,13 +1294,50 @@ def _mi_db_rows(ctx: _Context, result: dict) -> list[dict[str, Any]]:
     return [nested]
 
 
+def _json_default(value: Any) -> Any:
+    """``json.dumps`` hook for what the SDK models and REST payloads can hold that JSON cannot.
+
+    A timezone-aware ``datetime`` is written as ``2023-07-18T05:00:00Z`` (UTC, whole seconds), the
+    form the other timestamps in these files already have, so the file does not depend on whether
+    the installed SDK serialised a time before it reached the exporter. A naive ``datetime`` has no
+    known zone, so it is written without the ``Z`` rather than claimed to be UTC. A ``date`` is
+    ISO 8601, a ``timedelta`` is ISO 8601 duration and an ``Enum`` is its value. Any other type
+    raises ``TypeError``; ``build_csv_files`` reports the file as not written, so the run does not
+    pass it off as complete.
+    """
+    if isinstance(value, datetime):
+        if value.tzinfo is not None:
+            return value.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return value.strftime("%Y-%m-%dT%H:%M:%S")
+    if isinstance(value, date):
+        return value.isoformat()
+    if isinstance(value, timedelta):
+        return _iso_duration(value)
+    if isinstance(value, Enum):
+        return value.value
+    raise TypeError(f"Object of type {value.__class__.__name__} is not JSON serializable")
+
+
+def _iso_duration(value: timedelta) -> str:
+    """``timedelta`` as an ISO 8601 duration such as ``P1DT2H3M4S``."""
+    total = int(value.total_seconds())
+    sign = "-" if total < 0 else ""
+    days, rest = divmod(abs(total), 86400)
+    hours, rest = divmod(rest, 3600)
+    minutes, seconds = divmod(rest, 60)
+    return f"{sign}P{days}DT{hours}H{minutes}M{seconds}S"
+
+
 def _render_mi_json(rows: list[dict[str, Any]]) -> str:
-    return json.dumps(rows[0] if rows else {}, indent=2, ensure_ascii=False) + "\n"
+    return (
+        json.dumps(rows[0] if rows else {}, indent=2, ensure_ascii=False, default=_json_default)
+        + "\n"
+    )
 
 
 def _render_json(rows: list[dict[str, Any]]) -> str:
     """The rows as a JSON array, even for one row (``ConvertTo-Json -InputObject @(...)``)."""
-    return json.dumps(rows, indent=2, ensure_ascii=False) + "\n"
+    return json.dumps(rows, indent=2, ensure_ascii=False, default=_json_default) + "\n"
 
 
 # ── Recovery Services vault items and policies ────────────────────────────────
@@ -1980,7 +2022,7 @@ def _render_ps_json(rows: list[dict[str, Any]]) -> str:
     if not rows:
         return ""
     body = rows[0] if len(rows) == 1 else rows
-    return json.dumps(body, indent=2, ensure_ascii=False) + "\n"
+    return json.dumps(body, indent=2, ensure_ascii=False, default=_json_default) + "\n"
 
 
 # ── azure_sizing_summary ──────────────────────────────────────────────────────
@@ -2354,8 +2396,20 @@ def rows_by_file(result: dict) -> dict[str, list[dict[str, Any]]]:
     return {spec.prefix: spec.rows(ctx, result) for spec in _active_specs(result)}
 
 
+def _where(exc: BaseException) -> str:
+    """Where ``exc`` was raised (file, line, function), never its message, which can hold
+    customer values."""
+    frames = traceback.extract_tb(exc.__traceback__)
+    return " <- ".join(
+        f"{os.path.basename(f.filename)}:{f.lineno} in {f.name}" for f in reversed(frames[-3:])
+    )
+
+
 def build_csv_files(
-    result: dict, stamp: str, anonymizer: Optional[Anonymizer] = None
+    result: dict,
+    stamp: str,
+    anonymizer: Optional[Anonymizer] = None,
+    failed: Optional[list[str]] = None,
 ) -> dict[str, str]:
     """File name -> CSV text for every file in ``FILES`` that the run did not skip.
 
@@ -2363,29 +2417,51 @@ def build_csv_files(
     With an ``anonymizer`` the values are replaced as the files are built, in the order PowerShell
     anonymizes its lists in, so the numbers in the labels follow the same order. The summary is not
     anonymized: it holds regions, sizes and counts.
+
+    One file that cannot be built does not cost the run the others, since the scan is the
+    expensive part. Its prefix is appended to ``failed`` (when given) and it is logged, so the
+    caller can tell the user the output is incomplete. A failure while anonymizing is not
+    survivable: later files are labelled against the mapping built so far, so it is raised.
     """
     tag_names, ctx = _context_for(result)
     specs = _active_specs(result)
     order = sorted(specs, key=lambda s: file_rank(s.prefix)) if anonymizer else specs
     texts: dict[str, str] = {}
     for spec in order:
-        rows = spec.rows(ctx, result)
-        if anonymizer is not None and spec.anonymize:
-            rows = [anonymizer.anonymize_row(row) for row in rows]
-        if not rows and not spec.write_empty:
-            continue
-        if anonymizer is not None and spec.omit_when_anonymized:
-            continue
-        texts[spec.prefix] = (
-            spec.renderer(rows)
-            if spec.renderer
-            else render(
-                _header_for(spec, rows, tag_names, anonymizer),
-                rows,
-                spec.quoted_empty,
-                spec.quote_empty_tags,
+        stage = "rows"
+        try:
+            rows = spec.rows(ctx, result)
+            if anonymizer is not None and spec.anonymize:
+                stage = "anonymize"
+                rows = [anonymizer.anonymize_row(row) for row in rows]
+            stage = "render"
+            if not rows and not spec.write_empty:
+                continue
+            if anonymizer is not None and spec.omit_when_anonymized:
+                continue
+            texts[spec.prefix] = (
+                spec.renderer(rows)
+                if spec.renderer
+                else render(
+                    _header_for(spec, rows, tag_names, anonymizer),
+                    rows,
+                    spec.quoted_empty,
+                    spec.quote_empty_tags,
+                )
             )
-        )
+        except Exception as exc:  # noqa: BLE001
+            if stage == "anonymize":
+                raise
+            # Log the file, the stage, the error type and where it was raised, never the message.
+            logger.warning(
+                "Could not write %s: %s failed (%s at %s); the other files are still written",
+                spec.prefix,
+                stage,
+                type(exc).__name__,
+                _where(exc),
+            )
+            if failed is not None:
+                failed.append(spec.prefix)
     return {
         f"{spec.prefix}{spec.separator}{stamp}.{spec.extension}": texts[spec.prefix]
         for spec in specs
@@ -2394,14 +2470,33 @@ def build_csv_files(
 
 
 def write_csv_files(
-    result: dict, directory: str, stamp: str, anonymizer: Optional[Anonymizer] = None
+    result: dict,
+    directory: str,
+    stamp: str,
+    anonymizer: Optional[Anonymizer] = None,
+    failed: Optional[list[str]] = None,
 ) -> list[str]:
-    """Write the CSV files into ``directory`` and return their paths."""
+    """Write the CSV files into ``directory`` and return their paths.
+
+    A file that could not be built or saved is left out and its name (or prefix) is appended to
+    ``failed`` when given, so the caller can say the output is incomplete. A file that failed
+    part-way through being saved is removed, so no truncated file is left to be picked up.
+    """
     os.makedirs(directory, exist_ok=True)
     paths = []
-    for name, text in build_csv_files(result, stamp, anonymizer).items():
+    for name, text in build_csv_files(result, stamp, anonymizer, failed).items():
         path = os.path.join(directory, name)
-        with open(path, "w", encoding="utf-8", newline="") as f:
-            f.write(text)
+        try:
+            with open(path, "w", encoding="utf-8", newline="") as f:
+                f.write(text)
+        except OSError as exc:
+            logger.warning("Could not save %s (%s)", name, type(exc).__name__)
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            if failed is not None:
+                failed.append(name)
+            continue
         paths.append(path)
     return paths

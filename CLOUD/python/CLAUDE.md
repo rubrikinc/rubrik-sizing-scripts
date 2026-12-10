@@ -585,6 +585,13 @@ JSON keeps its `rubrik-discovery-<stamp>.json` name. Use `--no-csv` for JSON onl
   that differs only by case is kept is unspecified there.
 - **Tenant:** the tenant display name; an empty field when it has none.
 - **Empty files:** a file with no rows is empty, with no header, like `Export-Csv`.
+- **A file that cannot be built or saved** does not cost the run the others (the scan is the expensive
+  part). `build_csv_files` and `write_csv_files` take a `failed` list that receives its prefix or name; the
+  warning logs the stage, the error type and where it was raised, never the message (it can hold customer
+  values), and `main` prints a prominent "ZIP is incomplete" notice listing them. The ZIP is still written and the
+  exit code is unchanged. A file that failed part-way through being saved is removed. A failure while
+  anonymizing is raised instead: later files are labelled against the mapping built so far. A naive
+  `datetime` in a JSON file is written without `Z` (its zone is unknown); an aware one is UTC with `Z`.
 - **Row order:** PowerShell fills a hashtable for VMs, so its VM order is not stable. Python
   writes subscriptions in scan order and rows in API order.
 - **VM `BackupPolicies`:** joined from Recovery Services items of the VM workload on subscription,

@@ -2287,12 +2287,13 @@ def _main() -> None:
         json_path.write_text(result.to_json())
 
     csv_paths: list[str] = []
+    failed_files: list[str] = []
     if not args.no_csv:
         import csv_export
 
         file_stamp = started.strftime(csv_export.FILE_TIMESTAMP_FORMAT)
         csv_paths = csv_export.write_csv_files(
-            result.model_dump(), str(output_dir), file_stamp, anonymizer
+            result.model_dump(), str(output_dir), file_stamp, anonymizer, failed_files
         )
         report_rows = [*access_rows, *(row for entry in not_scanned for row in entry["rows"])]
         if report_rows:
@@ -2395,6 +2396,17 @@ def _main() -> None:
         )
         console.print("[dim]Keep these two files; they hold the real names.[/dim]")
     console.print()
+    if failed_files:
+        console.print(
+            "[bold yellow]WARNING: the ZIP is incomplete. These files could not be "
+            "written:[/bold yellow]"
+        )
+        for name in failed_files:
+            console.print(f"   {escape(name)}")
+        console.print(
+            "[yellow]Tell your Rubrik SE before sharing it; the run log has the details.[/yellow]"
+        )
+        console.print()
     console.print("[bold]Share the ZIP file with your Rubrik SE.[/bold]")
     console.print(
         "[dim]Your SE will prepare a detailed analysis report and schedule a review.[/dim]"
