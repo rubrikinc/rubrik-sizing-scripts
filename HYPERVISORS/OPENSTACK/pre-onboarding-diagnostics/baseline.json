@@ -1,0 +1,26 @@
+{
+  "baseline_version": "2026.12.3",
+  "cdm_versions": {
+    "9.6.2": {
+      "nova_min_microversion": "2.70",
+      "cinder_min_microversion": "3.64",
+      "proxy_agent_ports": [12800, 12801],
+      "request_timeout_seconds": 60,
+      "trusts_cluster_certificates": false
+    },
+    "9.6.3": {
+      "nova_min_microversion": "2.70",
+      "cinder_min_microversion": "3.64",
+      "proxy_agent_ports": [12800, 12801],
+      "request_timeout_seconds": 60,
+      "trusts_cluster_certificates": true
+    },
+    "9.7": {
+      "nova_min_microversion": "2.70",
+      "cinder_min_microversion": "3.64",
+      "proxy_agent_ports": [12800, 12801],
+      "request_timeout_seconds": 60,
+      "trusts_cluster_certificates": true
+    }
+  }
+}
