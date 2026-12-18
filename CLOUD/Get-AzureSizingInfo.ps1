@@ -7,6 +7,9 @@
 Gets all Azure VM Managed Disk and/or Azure SQL information in the specified subscription(s).
 
 .DESCRIPTION
+*** DECOMMISSION NOTICE: this PowerShell script will be decommissioned on 1st Feb 2027. ***
+*** Use the Python cloud sizing scripts instead: https://github.com/scaledata/sizing_apps/tree/master/sizing_scripts/cloud/python ***
+
 The "Get-AzureSizingInfo.ps1" script collects metadata about resources in Azure that Rubrik supports. This includes
 but is not limited to: Azure VMs, Azure VMs with Microsoft SQL, Azure Managed Disks, Azure SQL, Azure Managed Instances,
 Azure Database for PostgreSQL Flexible Server, Azure Storage Accounts, Azure Blob storage and Azure Files.
@@ -308,8 +311,32 @@ param (
   [string]$NotAnonymizeFields
 )
 
+# --- DECOMMISSION NOTICE (shown at start and end of the run) ---
+function Show-DecommissionNotice {
+  $lines = @(
+    '',
+    '  !!!  DECOMMISSION NOTICE  !!!',
+    '',
+    '  This PowerShell script (Get-AzureSizingInfo.ps1) will be DECOMMISSIONED on 1st Feb 2027',
+    '  and will no longer be supported after that date.',
+    '',
+    '  Please use the Python cloud sizing scripts instead:',
+    '    Get Started / README : https://github.com/scaledata/sizing_apps/tree/master/sizing_scripts/cloud/python',
+    ''
+  )
+  $width = ($lines | Measure-Object -Property Length -Maximum).Maximum + 2
+  Write-Host ''
+  Write-Host ('#' * ($width + 2)) -ForegroundColor Yellow -BackgroundColor DarkRed
+  foreach ($line in $lines) {
+    Write-Host ('#' + $line.PadRight($width) + '#') -ForegroundColor Yellow -BackgroundColor DarkRed
+  }
+  Write-Host ('#' * ($width + 2)) -ForegroundColor Yellow -BackgroundColor DarkRed
+  Write-Host ''
+}
+Show-DecommissionNotice
+
 # Script version — update this with every PR that modifies this script.
-$scriptVersion = "1.0.3"
+$scriptVersion = "1.0.5"
 
 # Provider-specific anonymization configuration
 $script:tagPrefix = "Tag:"
@@ -3287,3 +3314,5 @@ if ($azConfig.Value -eq $true) {
     Write-Error "Error: $_"
   }
 }
+
+Show-DecommissionNotice

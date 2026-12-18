@@ -1,3 +1,12 @@
+> # 🚨 DECOMMISSION NOTICE 🚨
+>
+> ## ⚠️ The PowerShell cloud sizing scripts in this directory will be **DECOMMISSIONED on 1st Feb 2027**. ⚠️
+>
+> **Please use the Python cloud sizing scripts instead:**
+> ### 👉 [Python Cloud Sizing Scripts — README / Get Started](https://github.com/scaledata/sizing_apps/tree/master/sizing_scripts/cloud/python) 👈
+
+---
+
 # Cloud Sizing Scripts README
 
 This contains information about Rubrik scripts for collecting sizing information for resources across AWS, Azure, and GCP. Below you will find detailed instructions on setting up prerequisites, running the scripts, and understanding their functionalities, including the anonymization feature.

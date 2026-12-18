@@ -7,6 +7,9 @@
 Gets all GCE VMs, GCE disks, Cloud SQL instances, and Spanner instances with sizing information.
 
 .DESCRIPTION
+*** DECOMMISSION NOTICE: this PowerShell script will be decommissioned on 1st Feb 2027. ***
+*** Use the Python cloud sizing scripts instead: https://github.com/scaledata/sizing_apps/tree/master/sizing_scripts/cloud/python ***
+
 The 'Get-GCPSizingInfo.ps1' script gets all GCE VMs, GCE Disks, Cloud SQL instances, and
 Spanner instances in the specified projects. For each GCE VM it grabs the total number of
 disks and total size (GiB) for all disks. For Cloud SQL instances, it collects storage size,
@@ -162,8 +165,32 @@ param (
   [switch]$SkipBigQuery
 )
 
+# --- DECOMMISSION NOTICE (shown at start and end of the run) ---
+function Show-DecommissionNotice {
+  $lines = @(
+    '',
+    '  !!!  DECOMMISSION NOTICE  !!!',
+    '',
+    '  This PowerShell script (Get-GCPSizingInfo.ps1) will be DECOMMISSIONED on 1st Feb 2027',
+    '  and will no longer be supported after that date.',
+    '',
+    '  Please use the Python cloud sizing scripts instead:',
+    '    Get Started / README : https://github.com/scaledata/sizing_apps/tree/master/sizing_scripts/cloud/python',
+    ''
+  )
+  $width = ($lines | Measure-Object -Property Length -Maximum).Maximum + 2
+  Write-Host ''
+  Write-Host ('#' * ($width + 2)) -ForegroundColor Yellow -BackgroundColor DarkRed
+  foreach ($line in $lines) {
+    Write-Host ('#' + $line.PadRight($width) + '#') -ForegroundColor Yellow -BackgroundColor DarkRed
+  }
+  Write-Host ('#' * ($width + 2)) -ForegroundColor Yellow -BackgroundColor DarkRed
+  Write-Host ''
+}
+Show-DecommissionNotice
+
 # Script version — update this with every PR that modifies this script.
-$scriptVersion = "1.0.5"
+$scriptVersion = "1.0.7"
 
 # Save the current culture so it can be restored later
 $CurrentCulture = [System.Globalization.CultureInfo]::CurrentCulture
@@ -1271,3 +1298,5 @@ Write-Host
 Write-Host
 Write-Host "Please send $archiveFile to your Rubrik representative." -ForegroundColor Cyan
 Write-Host
+
+Show-DecommissionNotice

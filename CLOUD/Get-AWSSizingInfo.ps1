@@ -8,6 +8,9 @@
     Gets all EC2 instances and RDS instances with the # of attached volumes and provisioned sizes.
 
   .DESCRIPTION
+  *** DECOMMISSION NOTICE: this PowerShell script will be decommissioned on 1st Feb 2027. ***
+  *** Use the Python cloud sizing scripts instead: https://github.com/scaledata/sizing_apps/tree/master/sizing_scripts/cloud/python ***
+
     The 'Get-AWSSizingInfo.ps1' script gets all EC2 instances, EC2 unattached volumes and RDS databases
     in the specified region(s). For each EC2 instance it grabs the total number of volumes and total 
     size for all volumes. For each EC2 unattached volume it grabs the size of the volume, ID and type.
@@ -418,8 +421,32 @@ param (
   [switch]$SkipBackupCosts
 )
 
+# --- DECOMMISSION NOTICE (shown at start and end of the run) ---
+function Show-DecommissionNotice {
+  $lines = @(
+    '',
+    '  !!!  DECOMMISSION NOTICE  !!!',
+    '',
+    '  This PowerShell script (Get-AWSSizingInfo.ps1) will be DECOMMISSIONED on 1st Feb 2027',
+    '  and will no longer be supported after that date.',
+    '',
+    '  Please use the Python cloud sizing scripts instead:',
+    '    Get Started / README : https://github.com/scaledata/sizing_apps/tree/master/sizing_scripts/cloud/python',
+    ''
+  )
+  $width = ($lines | Measure-Object -Property Length -Maximum).Maximum + 2
+  Write-Host ''
+  Write-Host ('#' * ($width + 2)) -ForegroundColor Yellow -BackgroundColor DarkRed
+  foreach ($line in $lines) {
+    Write-Host ('#' + $line.PadRight($width) + '#') -ForegroundColor Yellow -BackgroundColor DarkRed
+  }
+  Write-Host ('#' * ($width + 2)) -ForegroundColor Yellow -BackgroundColor DarkRed
+  Write-Host ''
+}
+Show-DecommissionNotice
+
 # Script version — update this with every PR that modifies this script.
-$scriptVersion = "1.3.2"
+$scriptVersion = "1.3.4"
 
 # Provider-specific anonymization configuration
 $script:tagPrefix = "Tag:"
@@ -6559,3 +6586,5 @@ Write-Host
 Write-Host
 Write-Host "Please send $archiveFile to your Rubrik representative" -ForegroundColor Cyan
 Write-Host
+
+Show-DecommissionNotice

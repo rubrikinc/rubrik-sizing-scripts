@@ -2,6 +2,9 @@
 .SYNOPSIS
     A script to combine CSV files with the same prefix into one file, keeping only one set of headers.
 .DESCRIPTION
+    *** DECOMMISSION NOTICE: this PowerShell script will be decommissioned on 1st Feb 2027. ***
+    *** Use the Python cloud sizing scripts instead: https://github.com/scaledata/sizing_apps/tree/master/sizing_scripts/cloud/python ***
+
     This PowerShell script takes in a directory path as a parameter, finds all CSV files within, and groups them by their prefix (the text before the first dash in the filename).
     Each group of files with the same prefix is combined into one CSV file. 
     If a CSV file is empty, it will be ignored during the aggregation. 
@@ -25,6 +28,30 @@ param (
     # Path to the directory containing the CSV files
     [string]$directoryPath = "./"
 )
+
+# --- DECOMMISSION NOTICE (shown at start and end of the run) ---
+function Show-DecommissionNotice {
+  $lines = @(
+    '',
+    '  !!!  DECOMMISSION NOTICE  !!!',
+    '',
+    '  This PowerShell script (consolidate.ps1) will be DECOMMISSIONED on 1st Feb 2027',
+    '  and will no longer be supported after that date.',
+    '',
+    '  Please use the Python cloud sizing scripts instead:',
+    '    Get Started / README : https://github.com/scaledata/sizing_apps/tree/master/sizing_scripts/cloud/python',
+    ''
+  )
+  $width = ($lines | Measure-Object -Property Length -Maximum).Maximum + 2
+  Write-Host ''
+  Write-Host ('#' * ($width + 2)) -ForegroundColor Yellow -BackgroundColor DarkRed
+  foreach ($line in $lines) {
+    Write-Host ('#' + $line.PadRight($width) + '#') -ForegroundColor Yellow -BackgroundColor DarkRed
+  }
+  Write-Host ('#' * ($width + 2)) -ForegroundColor Yellow -BackgroundColor DarkRed
+  Write-Host ''
+}
+Show-DecommissionNotice
 
 function Protect-CsvValue {
   param($Value)
@@ -98,3 +125,5 @@ foreach ($prefix in $prefixes) {
     # Write the combined data to a new CSV file in the directory the script is run from
     $combinedData | Export-Csv -Path "${prefix}_combined.csv" -NoTypeInformation
 }
+
+Show-DecommissionNotice
