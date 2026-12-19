@@ -10,18 +10,15 @@ verdict.
 
 - **Python 3.10 or later** on Linux, macOS or Windows. Only the Python standard library is used, so there is
   nothing to install and the script works on hosts without internet access.
-  - **Python 3.13 or later is recommended** if you don't enter a CA certificate in RSC and any service endpoint URL
-    contains the project ID. Checking that such an endpoint is trusted needs Keystone's full certificate chain,
-    which only Python 3.13+ exposes. On older versions the script reports a Warning for that endpoint instead of a
-    Pass or Fail.
+  - **Python 3.13 or later is recommended** if you don't enter a CA certificate in RSC, because some certificate
+    checks need it. On older versions the script reports a Warning for those endpoints instead of a Pass or Fail.
 - **Network access** over HTTPS to the Keystone URL and to every service endpoint in the catalog (Nova, Glance,
   Neutron, Cinder).
 - **The service account Rubrik will use**: username, password, the name of its domain, and the region.
 - **Supported Rubrik cluster versions:** 9.6.2, 9.6.3, and 9.7 or later. Enter your cluster's actual version; the
   script applies the requirements of the newest listed version at or below it. If you don't enter a version, the
   latest is assumed.
-- **Direct network access.** The script connects straight to OpenStack and does not use proxy settings, the same
-  way the Rubrik cluster connects.
+- **Direct network access.** The script connects directly to OpenStack and does not use proxy settings.
 
 ## Download
 
@@ -184,8 +181,7 @@ sharing.
 
 ## Known limits
 
-- When no CA is given and a service endpoint has the project ID in its URL, Rubrik trusts that endpoint through
-  Keystone's certificate chain. Comparing the two chains needs Python 3.13 or later. On older versions, the script
-  reports a Warning unless the endpoint presents the same certificate as Keystone.
+- When no CA is given, some certificate checks need Python 3.13 or later. On older versions, the script reports a
+  Warning for those endpoints instead of a Pass or Fail.
 - Free IP addresses on the proxy network can usually only be read with an admin role. Without it, the script
   reports a Warning instead of a Pass.

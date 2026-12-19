@@ -1191,7 +1191,7 @@ class Checker:
                 self.report.add(category, check, NOT_CHECKED, "No endpoint found, see Region and services.")
             elif failures[kind]:
                 self.report.add(category, check, FAIL,
-                                "Inventory refresh lists %s in every project; any error fails the refresh." % what,
+                                "Inventory refresh lists %s in every project, so each project must allow it." % what,
                                 found="; ".join(failures[kind]),
                                 expected="HTTP 200 for each list call in every project",
                                 fix="Grant the account read access to %s in these projects. HTTP 403 means a "
