@@ -351,8 +351,9 @@ function Test-ExoBrokerAssemblyConflict {
 }
 
 function Write-ExoBrokerRemediation {
+  param ([string]$Target = 'Exchange Online')
   Write-Host ""
-  Write-Host "[ERROR] Exchange Online connect failed due to a stale Microsoft.Identity.Client assembly." -ForegroundColor Red
+  Write-Host "[ERROR] $Target connect failed due to a stale Microsoft.Identity.Client assembly." -ForegroundColor Red
   Write-Host "        An older Microsoft.Identity.Client.dll is already loaded into this PowerShell session" -ForegroundColor Red
   Write-Host "        (commonly from the legacy AzureAD/AzureADPreview modules or an outdated Microsoft.Graph)." -ForegroundColor Red
   Write-Host "        PowerShell cannot unload it, so this session is unrecoverable." -ForegroundColor Red
@@ -455,11 +456,14 @@ if ($UseAppAccess -eq $true) {
     $ClientSecretCredential = Get-Credential -Credential $clientId
 
     try {
-        Connect-MgGraph -TenantId $tenantId -ClientSecretCredential $clientSecretCredential
+        Connect-MgGraph -TenantId $tenantId -ClientSecretCredential $clientSecretCredential -ErrorAction Stop
     }
     catch {
         $errorException = $_.Exception
         $errorMessage = $errorException.Message
+        if (Test-ExoBrokerAssemblyConflict -Message $errorMessage) {
+            Write-ExoBrokerRemediation -Target 'Microsoft Graph'
+        }
         Write-Host "[ERROR] Unable to Connect to the Microsoft Graph PowerShell Module: $errorMessage"
         return
     }
@@ -490,11 +494,14 @@ if ($UseAppAccess -eq $true) {
     Write-Host "[INFO] Please authenticate through an user with the following permissions:"
     Write-Host "'Reports.Read.All', 'User.Read.All', and 'Group.Read.All'."
     try {
-        Connect-MgGraph -Scopes "Reports.Read.All", "User.Read.All", "Group.Read.All"  | Out-Null
+        Connect-MgGraph -Scopes "Reports.Read.All", "User.Read.All", "Group.Read.All" -ErrorAction Stop | Out-Null
     }
     catch {
         $errorException = $_.Exception
         $errorMessage = $errorException.Message
+        if (Test-ExoBrokerAssemblyConflict -Message $errorMessage) {
+            Write-ExoBrokerRemediation -Target 'Microsoft Graph'
+        }
         Write-Host "[ERROR] Unable to Connect to the Microsoft Graph PowerShell Module: $errorMessage"
         return
     }
