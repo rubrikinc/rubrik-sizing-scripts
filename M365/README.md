@@ -80,6 +80,13 @@ The script will calculate annual growth rates for 10%, 20%, and 30% annual growt
 
 
 
+## Troubleshooting
+
+If the script stops at the Microsoft Graph sign-in with `Method not found ... WithLogging(IIdentityLogger, Boolean)`, an older copy of Microsoft's sign-in library is already loaded in your PowerShell window. Re-running in the same window will not help. See [Troubleshooting](./Troubleshooting/README.md) for the cause and a launcher that checks your modules and runs this script in a clean PowerShell process:
+```
+pwsh -NoProfile -File ./Troubleshooting/Invoke-RubrikM365Sizing.ps1
+```
+
 ## What information does the script access?
 
 The majority of the information collected is directly from the Microsoft 365 [Usage reports](https://docs.microsoft.com/en-us/microsoft-365/admin/activity-reports/activity-reports?view=o365-worldwide) that are found in the admin center.
